@@ -1,5 +1,5 @@
 {
-  "name": "opencode-trae-auth-own",
+  "name": "trae-oauth",
   "version": "0.2.98",
   "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — self-maintained fork of @magpie-community/opencode-trae-auth with fixes for 4011 access_rejected, the available_tool_list gate, agent-v3 tool calls and long-context prompts.",
   "type": "module",
@@ -25,7 +25,8 @@
     "trae",
     "trae-cn",
     "trae-global",
-    "bytedance"
+    "bytedance",
+    "trae-oauth"
   ],
   "license": "MIT",
   "repository": {

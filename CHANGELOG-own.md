@@ -1,7 +1,7 @@
-# opencode-trae-auth-own — 自建维护版
+# trae-oauth — 自建维护版
 
 基于 `@magpie-community/opencode-trae-auth@0.2.97`（MIT，作者已表示不再继续更新）。
-本目录是本地自建版本，包名 `opencode-trae-auth-own`，版本 `0.2.98`。
+本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.98`。
 相对上游的完整改动见 `patches.diff`。
 
 ## 加载

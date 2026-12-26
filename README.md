@@ -2,7 +2,7 @@
 
 Trae CN / Trae Global as a provider for [Magpie](https://github.com/yetone/magpie) (and OpenCode).
 
-npm package: `opencode-trae-auth-own`. A fork of [`@magpie-community/opencode-trae-auth`](https://github.com/magpie-community/plugins/tree/main/packages/trae) 0.2.97. I made it because on Dec 26, 2026 Trae CN started answering every request from outside its own client with `403 4011 access_rejected [U002]`, and upstream decided not to carry the workarounds. The fixes are small, so here they are.
+npm package: `trae-oauth`. A fork of [`@magpie-community/opencode-trae-auth`](https://github.com/magpie-community/plugins/tree/main/packages/trae) 0.2.97. I made it because on Dec 26, 2026 Trae CN started answering every request from outside its own client with `403 4011 access_rejected [U002]`, and upstream decided not to carry the workarounds. The fixes are small, so here they are.
 
 Unofficial. Not reviewed by magpie. It works as of 2026-12-27 and will probably break again the next time Trae changes something.
 
@@ -32,7 +32,7 @@ magpie plugin rm @magpie-community/opencode-trae-auth@latest
 
 # pick one
 magpie plugin add github:mojingjing-git/Trae-Oauth
-# magpie plugin add opencode-trae-auth-own      (npm, once published)
+# magpie plugin add trae-oauth      (npm, once published)
 # magpie plugin add F:\path\to\this\folder      (local checkout)
 ```
 
