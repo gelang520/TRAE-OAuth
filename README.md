@@ -1,69 +1,69 @@
 # opencode-trae-auth-own
 
-**Trae CN / Trae Global provider plugin for [Magpie](https://github.com/yetone/magpie) and OpenCode** — a self-maintained fork of [`@magpie-community/opencode-trae-auth`](https://github.com/magpie-community/plugins/tree/main/packages/trae) 0.2.97 with fixes for the issues that broke Trae CN after 2026-12-26.
+Trae CN / Trae Global as a provider for [Magpie](https://github.com/yetone/magpie) (and OpenCode).
 
-> Unofficial fork, MIT licensed, not reviewed by magpie's maintainers. Trae CN's server checks change often; expect to update.
+This is a fork of [`@magpie-community/opencode-trae-auth`](https://github.com/magpie-community/plugins/tree/main/packages/trae) 0.2.97. I made it because on Dec 26, 2026 Trae CN started answering every request from outside its own client with `403 4011 access_rejected [U002]`, and upstream decided not to carry the workarounds. The fixes are small, so here they are.
 
-## What's fixed compared to upstream 0.2.97
+Unofficial. Not reviewed by magpie. It works as of 2026-12-27 and will probably break again the next time Trae changes something.
 
-| Problem | Symptom | Fix in this fork |
-|---|---|---|
-| `create_agent_task` gate on tool list | `403 4011 access_rejected [U002]` on every task | `available_tool_list` padded with unique placeholder slots to 16, while placeholder-name tool calls are filtered out of responses so they never reach the client |
-| `user_input` ~1 MiB JSON gate | prompts > 512 KiB hit 4011 (the real ceiling is 1,048,576 bytes on `user_input` JSON, not the model window) | full prompt stays in `render_context.variables` (which the model reads, tested to 4 MB); `user_input` carries a head+tail, UTF-8-safe excerpt sized to stay under 950 KB |
-| Huge requests / overflow | long context requests killed accounts for 30 min | local preflight returns OpenAI `400 context_length_exceeded` above 3.8 MB prompt bytes (trae-cn only), so Magpie treats it as overflow and fails over to another group member without resting the account |
-| Agent-v3 client identity | 4011 without client headers | `X-Helios` / `X-Medusa` / `X-Neptune` etc. client-shaped headers, client version 3.4.44 |
-| Empty / cut turns | empty turns retried poorly, `turn_cut_early` treated as account refusal | retries up to 2 times when nothing was emitted yet; never mistaken for an account refusal |
-| Robustness | unbounded SSE / HTTP enterprise endpoint | 4 MB SSE line cap; enterprise direct endpoint limited to https (or loopback http) |
+## What was wrong
 
-Full detail, audit notes and known deferred items: [`CHANGELOG-own.md`](CHANGELOG-own.md) · exact diff against 0.2.97: [`patches.diff`](patches.diff) · upstream docs: [`UPSTREAM-README.md`](UPSTREAM-README.md).
+Every trae-cn model failed with:
+
+```
+HTTP 403 {"code":4011,"message":"access_rejected [U002]"}
+```
+
+The accounts were fine, the official Trae app still talked, signing in again didn't help. Digging through the agent-v3 wire protocol turned up a handful of gates that all return the same 4011:
+
+- `create_agent_task` wants a reasonably long `available_tool_list`. Send an empty one and you get 4011. This plugin sent `[]`. It now pads the list to 16 entries and throws away any call to a placeholder name on the way back, so the client never sees a tool it didn't declare.
+- `user_input` (the JSON field, not the prompt text) has a ~1 MiB ceiling. The old body put the whole prompt there twice, once in `query` and once in `text_content`, which made it look like a 512 KiB prompt limit. It isn't: the model reads `render_context.variables.raw_input`, which takes the full prompt (tried up to 4 MB). So the full prompt stays there, and `user_input` keeps a head+tail excerpt clamped under 950 KB.
+- Requests over 3.8 MB of prompt text get a local `400 context_length_exceeded` instead. Magpie understands that as an overflow, sends the request to another member of the routing group, and doesn't put the account in the 30-minute penalty box. Before, the oversized request got 4011, the plugin reported it as a rate limit, and both trae-cn accounts went to sleep for half an hour.
+- The plugin also sends client-shaped `X-Helios` / `X-Medusa` headers and reports itself as client 3.4.44.
+- A turn that ends empty or gets cut early is retried (up to twice) while nothing has been emitted yet. `turn_cut_early` no longer counts as an account refusal.
+- Small hardening: SSE lines capped at 4 MB, enterprise direct endpoints only over https, `uiPromptOf` won't slice a UTF-8 character in half.
+
+If you want the measurements, the audit notes and the stuff I knowingly left alone, they're in [`CHANGELOG-own.md`](CHANGELOG-own.md). The diff against 0.2.97 is [`patches.diff`](patches.diff). Upstream's own docs are kept as [`UPSTREAM-README.md`](UPSTREAM-README.md).
 
 ## Install
 
-Requires a recent Magpie (tested on 0.1.7771).
-
-```sh
-# from npm (once published)
-magpie plugin add opencode-trae-auth-own
-
-# or straight from GitHub
-magpie plugin add github:mojingjing-git/opencode-trae-auth-own
-
-# or from a local folder
-magpie plugin add /path/to/opencode-trae-auth-own
-```
-
-If the community package is installed, remove or disable it first — both provide the same provider ids (`trae-cn`, `trae-global`):
-
 ```sh
 magpie plugin rm @magpie-community/opencode-trae-auth@latest
-magpie plugin add opencode-trae-auth-own
+
+# pick one
+magpie plugin add github:mojingjing-git/opencode-trae-auth-own
+# magpie plugin add opencode-trae-auth-own      (npm, once published)
+# magpie plugin add F:\path\to\this\folder      (local checkout)
 ```
 
-Existing sign-ins in `~/.config/magpie/plugin-auth.json` (keys `trae-cn` / `trae-global`) are reused as-is; no need to log in again. Keep `magpie plugin autoupdate` in mind for npm installs: this fork has no maintainer auto-sync with upstream.
+Your existing sign-ins are reused, no need to log in again. Restart Magpie. Then tick the models you want under Trae CN and call them as `trae-cn/<model>`, or put `trae-cn/<model>` in a routing group with your other providers.
 
-Then in Magpie's provider settings for **Trae CN**, tick the models you want (e.g. `deepseek-v4.1-flash-1214-max`) and use `trae-cn/<model>` or include it in a routing group.
+One thing worth knowing: the `contexts` value in `providers.json` is in tokens, while Trae's `user_input` gate is in bytes. If you want everything to stay on Trae, keep the context around 100k tokens; if you leave it at 512k, the occasional giant request just overflows to another group member.
 
-## Notes
+## Things that might bite you
 
-- Trae CN's `create_agent_task` task request carries the prompt in `render_context.variables` (full text) and a clipped copy in `user_input`; this relies on observed behaviour (2026-12-27) and may change when Trae updates its client.
-- This fork contains protocol compatibility patches (client-shaped `X-Helios`/`X-Medusa` headers and the `user_input` size workaround). Some maintainers consider those signature-forgery territory — see upstream issue #2998. Use at your own discretion and according to your Trae account's terms.
-- Not affiliated with ByteDance / Trae or magpie's maintainers.
+- These are protocol compatibility hacks, not magic. If Trae tightens the checks, this stops working.
+- Fake `X-Helios` / `X-Medusa` headers are exactly what upstream didn't want to merge, since they stand in for a signature the desktop client produces. Use your own judgement and your account's terms.
+- Tested on Trae CN, Magpie 0.1.7771, Windows, mostly `deepseek-v4.1-flash-*`. Trae Global is upstream code with only the SSE cap applied.
+- Performance: there is a known quadratic path in the streamed-text tool parser (`TextTools.push`). It only matters for very long tool calls written as plain text; nothing else in the hot path is slow.
 
-## Credits & license
+## Credits
 
-MIT. Based on [`magpie-community/plugins` `packages/trae`](https://github.com/magpie-community/plugins) (MIT, © 2026 magpie-community contributors), which itself ports parts of [`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) (MIT). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`LICENSE`](LICENSE).
+MIT. Based on [`magpie-community/plugins`](https://github.com/magpie-community/plugins) `packages/trae`, © 2026 magpie-community contributors, which ports parts of [`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub). See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ---
 
-## 中文说明
+## 中文
 
-**Magpie / OpenCode 的 Trae CN（以及 Trae Global）供应商插件**，基于社区版 `@magpie-community/opencode-trae-auth@0.2.97` 的自维护版本，修好了 2026-12-26 之后 Trae CN 不可用的问题：
+Magpie 的 Trae CN / Trae Global 供应商，基于社区版 `@magpie-community/opencode-trae-auth@0.2.97` 的自维护 fork。
 
-- `create_agent_task` 的 `available_tool_list` 过短就 4011 → 自动补足到 16 个占位槽，并在响应侧过滤占位工具名（避免把不存在的工具调用回放给 Codex）。
-- `user_input` JSON 约 1 MiB 就 4011 → 完整 prompt 保留在模型实际读取的 `render_context.variables`，`user_input` 仅放头尾截断副本（UTF-8 安全，序列化后 ≤ 950 KB），长上下文可用，不再被压成 512 KiB。
-- 超长请求（> 3.8 MB 提示词）本地直接返回 OpenAI `400 context_length_exceeded`，让 Magpie 按 overflow 切到同组其他供应商，不再把 trae-cn 账号按 4011 冷却 30 分钟。
-- 补全 `X-Helios` / `X-Medusa` 等客户端头，修复空回合/断流重试，SSE 缓冲上限等健壮性问题。
+起因是 2026-12-26 起 Trae CN 对所有非官方客户端请求一律返回 `403 4011 access_rejected [U002]`，社区版后来虽然补了客户端头，但请求仍然会撞别的东西。这个版本修了这些：
 
-**安装**：先移除社区版（`magpie plugin rm @magpie-community/opencode-trae-auth@latest`），再 `magpie plugin add github:mojingjing-git/opencode-trae-auth-own`（npm 发布后也可 `magpie plugin add opencode-trae-auth-own`）。已有登录态直接沿用，无需重新登录；之后重启 Magpie 生效。
+- `available_tool_list` 太短会被拒：现在补到 16 项，同时把占位名放回响应前过滤掉，不会把不存在的工具调用甩给 Codex。
+- `user_input` 的 JSON 超过约 1 MiB 会 4011：以前 prompt 在那儿放了两份，看起来像 512 KiB 的文本上限。实际上模型读的是 `render_context.variables`，单独放全文 4 MB 都能过。现在完整 prompt 放那里，`user_input` 只留头尾截断版（序列化后 ≤ 950 KB）。
+- 提示词超过 3.8 MB 时本地直接回 `400 context_length_exceeded`，Magpie 会按 overflow 切到路由组里别的供应商，不再把 trae-cn 冷却 30 分钟。
+- 补 `X-Helios` / `X-Medusa` 等客户端头，修空回合/断流重试，给 SSE 加 4 MB 上限，企业直连只允许 https。
 
-**注意**：这是非官方自维护版本，magpie 不审阅；其中的客户端头填充与 `user_input` 截断属于协议兼容变通，可能随 Trae 客户端更新失效，是否使用请自行判断并遵守 Trae 的使用条款。详细改动见 [`CHANGELOG-own.md`](CHANGELOG-own.md) 与 [`patches.diff`](patches.diff)。
+安装、注意事项和英文版在上面的正文里。详细的改动记录和测量数据见 [`CHANGELOG-own.md`](CHANGELOG-own.md)，相对上游 0.2.97 的完整 diff 见 [`patches.diff`](patches.diff)。仓库内置的上游原版文档在 [`UPSTREAM-README.md`](UPSTREAM-README.md)。
+
+这不是 magpie 官方插件，也不承诺兼容性；协议变了就要再修。用不用、合不合规，自行判断。
