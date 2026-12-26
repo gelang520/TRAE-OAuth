@@ -31,7 +31,7 @@ If you want the measurements, the audit notes and the stuff I knowingly left alo
 magpie plugin rm @magpie-community/opencode-trae-auth@latest
 
 # pick one
-magpie plugin add github:mojingjing-git/opencode-trae-auth-own
+magpie plugin add github:mojingjing-git/Trae-Oauth
 # magpie plugin add opencode-trae-auth-own      (npm, once published)
 # magpie plugin add F:\path\to\this\folder      (local checkout)
 ```

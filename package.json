@@ -30,11 +30,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mojingjing-git/opencode-trae-auth-own.git"
+    "url": "git+https://github.com/mojingjing-git/Trae-Oauth.git"
   },
-  "homepage": "https://github.com/mojingjing-git/opencode-trae-auth-own#readme",
+  "homepage": "https://github.com/mojingjing-git/Trae-Oauth#readme",
   "bugs": {
-    "url": "https://github.com/mojingjing-git/opencode-trae-auth-own/issues"
+    "url": "https://github.com/mojingjing-git/Trae-Oauth/issues"
   },
   "magpie": {
     "name": "Trae CN (own build)",
