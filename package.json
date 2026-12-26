@@ -30,14 +30,14 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mojingjing-git/Trae-Oauth.git"
+    "url": "git+https://github.com/mojingjing-git/TRAE-OAuth.git"
   },
-  "homepage": "https://github.com/mojingjing-git/Trae-Oauth#readme",
+  "homepage": "https://github.com/mojingjing-git/TRAE-OAuth#readme",
   "bugs": {
-    "url": "https://github.com/mojingjing-git/Trae-Oauth/issues"
+    "url": "https://github.com/mojingjing-git/TRAE-OAuth/issues"
   },
   "magpie": {
-    "name": "Trae CN (own build)",
+    "name": "TRAE-OAuth",
     "summary": {
       "zh": "Trae CN / Trae Global 的 Magpie 供应商（自维护版，含 4011、长上下文与工具调用修复）。",
       "en": "Trae CN / Trae Global provider for Magpie (maintained fork with 4011, long-context and tool fixes)."
