@@ -1,0 +1,46 @@
+{
+  "name": "opencode-trae-auth-own",
+  "version": "0.2.98",
+  "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — self-maintained fork of @magpie-community/opencode-trae-auth with fixes for 4011 access_rejected, the available_tool_list gate, agent-v3 tool calls and long-context prompts.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "agentv3.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "README.md",
+    "CHANGELOG-own.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "trae",
+    "trae-cn",
+    "trae-global",
+    "bytedance"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mojingjing-git/opencode-trae-auth-own.git"
+  },
+  "homepage": "https://github.com/mojingjing-git/opencode-trae-auth-own#readme",
+  "bugs": {
+    "url": "https://github.com/mojingjing-git/opencode-trae-auth-own/issues"
+  },
+  "magpie": {
+    "name": "Trae CN (own build)",
+    "summary": {
+      "zh": "Trae CN / Trae Global 的 Magpie 供应商（自维护版，含 4011、长上下文与工具调用修复）。",
+      "en": "Trae CN / Trae Global provider for Magpie (maintained fork with 4011, long-context and tool fixes)."
+    }
+  }
+}
