@@ -1,7 +1,7 @@
 # trae-oauth — 自建维护版
 
 基于 `@magpie-community/opencode-trae-auth@0.2.97`（MIT，作者已表示不再继续更新）。
-本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.99`。
+本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.100`。
 相对上游的完整改动见 `patches.diff`。
 
 ## 加载
@@ -35,6 +35,19 @@ Magpie 以本地路径加载本目录（spec 为目录绝对路径），provider
 - 网页 OAuth 回调成功页（`You're signed in`）追加一行 GitHub star 提示；
   在插件配置目录写 `.star-hinted` 标记，只提示一次，失败页不提示。
 - Magpie 的 `client.tui.showToast` 只写日志、不弹 UI，所以提示放在浏览器回调成功页。
+
+### 3. 审计修复（0.2.100）
+- `turn_cut_early` / 空回合重试耗尽等“回合自身错误”在非流式下不再回退 `llm_utils_chat`
+  （新增 `v3TurnEnded` 标记，仅在回合自身错误时直接返回，且不清 `onV3`；流中途的非 turn 错误仍按原逻辑回退）。
+- star 提示标记改为写入用户配置目录（`$XDG_CONFIG_HOME` 或 `~/.config` 下的 `trae-oauth/.star-hinted`），
+  用 `wx` 原子创建；不再使用宿主 `directory`（OpenCode 下是项目目录），撤销 `directory` 透传。
+- SSE 4 MB 上限改为按 UTF-8 字节累计每条事件的 data 行（无空行的连续 `data:` 也会抛错）；
+  行上限检查改在切完完整行之后，只查剩余未换行尾部，避免大 chunk 多小事件误报。
+- 占位工具过滤改为与 `availableToolList` 共用 `slotNamesOf` 计算的本次实际槽名集合，
+  客户端真的声明了 `__trae_client_tool_slot_*` 名字的工具不再被误删。
+- 重试 reasoning 改为按已发送内容做最长公共前缀去重（`reasoningDeduper`）：重复部分不回放，新增尾部照常输出。
+- `promptBytesOf` 接收 `sees`，预检移到 `sees` 计算之后；`flatten` 为 null 时用去掉图片 part 的副本估算，不把不可上传图片的 base64 算作 prompt 字节。
+- `askV3` 在重试循环外固定 `conversation_id`（`session || randomUUID()`），重试复用同一会话。
 
 ## 审计后暂未处理的已知项（后续可选）
 

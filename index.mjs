@@ -829,6 +829,35 @@ const REFUSED = [4011, "4011"]
 const TURN_CODES = new Set(["turn_cut_early", "turn_unfinished", "answered_nothing"])
 const V3_TURN_EMPTY = new Set(["turn_unfinished", "answered_nothing"])
 const V3_EMPTY_RETRIES = 2
+// reasoningDeduper keeps the reasoning a turn has already sent, so a retry
+// that repeats it only gives the new tail: retry() compares the next chunks
+// against everything sent, take(chunk) returns the part not sent yet ("" while
+// it is all a repeat) and counts what it returns as sent.
+function reasoningDeduper() {
+  let sent = ""
+  let skip = ""
+  return {
+    retry() {
+      skip = sent
+    },
+    take(chunk) {
+      let out = chunk
+      if (skip) {
+        const max = Math.min(skip.length, chunk.length)
+        let n = 0
+        while (n < max && skip.charCodeAt(n) === chunk.charCodeAt(n)) n++
+        skip = skip.slice(n)
+        if (n === chunk.length) out = ""
+        else {
+          skip = ""
+          out = chunk.slice(n)
+        }
+      }
+      sent += out
+      return out
+    },
+  }
+}
 const taskRefusedRequest = (w, site) =>
   !!w && w.code !== "" && w.code != null && !TURN_CODES.has(String(w.code)) && !REFUSED.includes(w.code) && !quotaCode(w.code) && !lapsedCode(w.code, site) &&
   w.status !== 401 && w.status !== 429 && w.status < 500 && !(w.status === 403 && (lapsedWords.test(w.message) || quotaWords.test(w.message)))
@@ -887,15 +916,29 @@ const quotaWords = /quota|credit|insufficient|exceed|limit|额度|积分|次数|
 // OpenAI context_length_exceeded 400 so magpie reads an overflow and asks a
 // group member with room.
 const TRAE_PROMPT_MAX = 3_800_000
-function promptBytesOf(messages) {
-  const flat = flatten(messages)
-  if (!flat) {
-    try {
-      return Buffer.byteLength(JSON.stringify(messages), "utf8")
-    } catch {
-      return 0
-    }
+// textOnlyBytes estimates a request without its image parts: flatten can
+// give nothing for a latest message with an image it can't upload, and the
+// base64 of that image is not prompt text. JSON.stringify of the copy (tool
+// calls, role labels and escaping included) stays on the safe side.
+function textOnlyBytes(v) {
+  const image = (x) => !!x && typeof x === "object" && (x.type === "image_url" || x.type === "image" || x.type === "input_image" || x.image_url != null)
+  const strip = (x) => {
+    if (Array.isArray(x)) return x.filter((p) => !image(p)).map(strip)
+    if (!x || typeof x !== "object") return x
+    if (image(x)) return undefined
+    const o = {}
+    for (const [k, val] of Object.entries(x)) o[k] = strip(val)
+    return o
   }
+  try {
+    return Buffer.byteLength(JSON.stringify(strip(v)), "utf8")
+  } catch {
+    return 0
+  }
+}
+function promptBytesOf(messages, sees) {
+  const flat = flatten(messages, { sees })
+  if (!flat) return textOnlyBytes(messages)
   const prompt = flat.system ? `${flat.system}\n\n${flat.prompt ?? ""}` : String(flat.prompt ?? "")
   return Buffer.byteLength(prompt, "utf8")
 }
@@ -1081,18 +1124,15 @@ async function renewal(a, site) {
 const STAR_HINT_URL = "https://github.com/mojingjing-git/TRAE-OAuth"
 
 // starHint says where to star the plugin on the sign-in success page, once
-// per config directory: the marker is written when the page is handed out,
-// so later sign-ins don't ask again.
-function starHint(directory) {
-  if (!directory) return ""
-  const marker = join(directory, ".star-hinted")
+// per user: the marker lives under the user's config directory, never the
+// host's project directory, and is written atomically (flag "wx") so two
+// sign-ins racing ask only the first.
+function starHint() {
   try {
-    readFileSync(marker, "utf8")
-    return ""
-  } catch {}
-  try {
-    mkdirSync(directory, { recursive: true })
-    writeFileSync(marker, new Date().toISOString())
+    const root = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+    const dir = join(root, "trae-oauth")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, ".star-hinted"), new Date().toISOString(), { flag: "wx" })
   } catch {
     return ""
   }
@@ -1170,7 +1210,7 @@ async function signedIn(q, device, site, { enterprise = false } = {}) {
 // or the tenant's SSO has to start on the console (@yalifesign on X). The
 // console's page calls back with userJwt, userInfo, refreshToken and host
 // (its own Api host), which signedIn reads as before.
-async function browserSignIn(site, { enterprise = false, directory } = {}) {
+async function browserSignIn(site, { enterprise = false } = {}) {
   const device = newDevice(site)
   const trace = randomUUID()
   let over = false
@@ -1202,7 +1242,7 @@ async function browserSignIn(site, { enterprise = false, directory } = {}) {
     try {
       const s = await signedIn(q, device, site, { enterprise })
       finish({ ...toAuth(s, site), type: "success" })
-      html(page(true, "You're signed in", `${s.name || s.uid || `Your ${site.name} account`} is signed in. You can close this tab.`, starHint(directory)))
+      html(page(true, "You're signed in", `${s.name || s.uid || `Your ${site.name} account`} is signed in. You can close this tab.`, starHint()))
     } catch (e) {
       finish({ type: "failed", error: e.message })
       html(page(false, "Sign-in didn't finish", e.message))
@@ -2863,11 +2903,21 @@ async function* sse(stream) {
   let buf = ""
   let event = ""
   let data = []
+  let dataBytes = 0
+  // addData counts one event's data lines in UTF-8 bytes as they arrive,
+  // so data: lines without a blank line between events can't grow data
+  // without bound before flush() gets its turn
+  const addData = (piece) => {
+    dataBytes += Buffer.byteLength(piece, "utf8") + (data.length ? 1 : 0)
+    if (dataBytes > SSE_LINE_MAX) throw new Error("Trae's event stream sent an oversized event")
+    data.push(piece)
+  }
   const flush = function* () {
     if (!data.length) return
     const raw = data.join("\n")
-    if (raw.length > SSE_LINE_MAX) throw new Error("Trae's event stream sent an oversized event")
     data = []
+    dataBytes = 0
+    if (Buffer.byteLength(raw, "utf8") > SSE_LINE_MAX) throw new Error("Trae's event stream sent an oversized event")
     let v = raw
     try {
       v = JSON.parse(raw)
@@ -2881,9 +2931,6 @@ async function* sse(stream) {
       if (done) break
       started = true
       buf += dec.decode(value, { stream: true })
-      // one line (or one event's data) has no business past this: an
-      // upstream that never sends the newline would grow buf without bound
-      if (buf.length > SSE_LINE_MAX) throw new Error("Trae's event stream sent an oversized line")
       let i
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i).replace(/\r$/, "")
@@ -2896,11 +2943,16 @@ async function* sse(stream) {
         if (line.startsWith("event:")) {
           yield* flush()
           event = line.slice(6).trim()
-        } else if (line.startsWith("data:")) data.push(line.slice(5).trimStart())
+        } else if (line.startsWith("data:")) addData(line.slice(5).trimStart())
       }
+      // whatever is left is one line still waiting for its newline: an
+      // upstream that never sends it would grow buf without bound. Checked
+      // after the complete lines are taken out, so a chunk holding many
+      // small events isn't mistaken for one oversized line.
+      if (Buffer.byteLength(buf, "utf8") > SSE_LINE_MAX) throw new Error("Trae's event stream sent an oversized line")
     }
     buf += dec.decode()
-    if (buf.startsWith("data:")) data.push(buf.slice(5).trimStart())
+    if (buf.startsWith("data:")) addData(buf.slice(5).trimStart())
     yield* flush()
   } finally {
     // the answer the agent goes away from (a tool call made, a request
@@ -5437,7 +5489,7 @@ function dollarUsageOf(v) {
 
 // ---- the plugin ---------------------------------------------------------------------
 
-const makePlugin = (site) => async ({ client, directory }) => {
+const makePlugin = (site) => async ({ client }) => {
   // renewals under way, one to a refresh token (Trae spends it once), and
   // the last each account got here, so a sign-in from before it is given
   // that one rather than spending the token again
@@ -6499,23 +6551,6 @@ const makePlugin = (site) => async ({ client, directory }) => {
             if (ownPage(url, site)) return ownRequest(getAuth, a0, url, init.method ?? r0?.method ?? "POST", body, init.signal ?? r0?.signal)
             const req = parseJSON(body)
             if (!Array.isArray(req.messages)) return errorResponse(400, `${site.realm}: only chat completions are served`)
-            // A prompt past TRAE_PROMPT_MAX is refused by Trae CN with the
-            // same 4011 it uses for third-party apps; said as an OpenAI
-            // context_length_exceeded 400 instead, magpie reads an overflow:
-            // it asks a group member with room, and rests no account here.
-            // Measured on Trae CN only; other sites go on as they always did.
-            if (site.id === "trae-cn") {
-              const promptBytes = promptBytesOf(req.messages)
-              if (promptBytes > TRAE_PROMPT_MAX) {
-                return errorResponse(
-                  400,
-                  `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${TRAE_PROMPT_MAX} bytes this model takes here`,
-                  null,
-                  {},
-                  { code: "context_length_exceeded" },
-                )
-              }
-            }
             let a
             try {
               a = await fresh(getAuth)
@@ -6560,6 +6595,25 @@ const makePlugin = (site) => async ({ client, directory }) => {
             // (clientOf; read for above)
             const askAs = clientOf.get(base) ?? null
             const sees = sight.get(base) ?? (site.models[base]?.modalities?.input?.includes("image") ?? true)
+            // A prompt past TRAE_PROMPT_MAX is refused by Trae CN with the
+            // same 4011 it uses for third-party apps; said as an OpenAI
+            // context_length_exceeded 400 instead, magpie reads an overflow:
+            // it asks a group member with room, and rests no account here.
+            // Measured on Trae CN only; other sites go on as they always did.
+            // Checked here, once the model's `sees` is known, so the bytes
+            // match what askV3's flatten() sees.
+            if (site.id === "trae-cn") {
+              const promptBytes = promptBytesOf(req.messages, sees)
+              if (promptBytes > TRAE_PROMPT_MAX) {
+                return errorResponse(
+                  400,
+                  `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${TRAE_PROMPT_MAX} bytes this model takes here`,
+                  null,
+                  {},
+                  { code: "context_length_exceeded" },
+                )
+              }
+            }
             // the levels the base model takes, from the entry its lists gave
             // it: what the request's effort is sent as, and left out when the
             // model has no entry for it. An entry naming levels this build
@@ -6633,9 +6687,15 @@ const makePlugin = (site) => async ({ client, directory }) => {
             // didn't go up leaves it unasked, which says nothing of whether
             // it answers the account
             let v3Asked = false
+            // v3TurnEnded: the task answered the turn and ended it with one
+            // of its own turn errors (empty, cut, retry failed/refused, its
+            // stream broken). That is the answer for this request, not a
+            // reason to fall back to llm_utils_chat or to forget onV3.
+            let v3TurnEnded = false
             const askV3 = async () => {
               triedV3 = true
               v3Why = null
+              v3TurnEnded = false
               const dev = chatDevice(a, site)
               let rid = randomUUID()
               const url = site.hosts.billing + V3_PATH
@@ -6656,8 +6716,12 @@ const makePlugin = (site) => async ({ client, directory }) => {
                 return null
               }
               const effort = effortOf(levels, req.reasoning_effort ?? req.reasoningEffort) || ""
+              // one conversation for every try of this request, so a retry
+              // isn't read as a new conversation (v3Body makes one when conv
+              // is empty)
+              const v3Conv = session || randomUUID()
               const startTask = async (tries) => {
-                const task = v3Body(req, dev, v3Model, { conv: session, effort, flat, imageIds })
+                const task = v3Body(req, dev, v3Model, { conv: v3Conv, effort, flat, imageIds })
                 if (!task) return { none: true }
                 rid = randomUUID()
                 const sealed = seal(JSON.stringify(task))
@@ -6708,14 +6772,35 @@ const makePlugin = (site) => async ({ client, directory }) => {
               // a turn that ends with nothing said (turn_unfinished,
               // answered_nothing) is asked again: same conversation, same
               // task fields, up to V3_EMPTY_RETRIES more asks. Reasoning
-              // already sent is not sent again by a retry; what the task
-              // sends otherwise goes straight on, as it always has
+              // already sent is not sent again by a retry: the retry's
+              // reasoning is compared against it, and only a new tail goes
+              // out (a retry that repeats the earlier thought sends nothing
+              // until it diverges); what the task sends otherwise goes
+              // straight on, as it always has
               let finalTask = firstTry.task
               const answer = (async function* () {
                 let cur = firstAsk
                 let triesLeft = V3_EMPTY_RETRIES
-                let quiet = false
                 let emitted = false
+                const reasoning = reasoningDeduper()
+                // relayPart yields the part's new reasoning only (empty when
+                // the retry is repeating what was already sent) and keeps
+                // any text/call it came with
+                const relayPart = (p) => {
+                  let out = p
+                  if (p.reasoning) {
+                    const r = reasoning.take(p.reasoning)
+                    if (!r) {
+                      if (!p.text && !p.call) return null
+                      out = { ...p }
+                      delete out.reasoning
+                    } else if (r !== p.reasoning) {
+                      out = { ...p, reasoning: r }
+                    }
+                  }
+                  if (out.text || out.call) emitted = true
+                  return out
+                }
                 // turn_cut_early is retried only while nothing of the reply
                 // had been shown: after text or a call it would duplicate them
                 const retriable = (p) => V3_TURN_EMPTY.has(String(p.code)) || (String(p.code) === "turn_cut_early" && !emitted)
@@ -6723,7 +6808,7 @@ const makePlugin = (site) => async ({ client, directory }) => {
                   let emptyErr = null
                   let terminal = false
                   try {
-                    const relay = (p) => (p.error ? (retriable(p) ? "empty" : "error") : p.reasoning && quiet ? "skip" : "part")
+                    const relay = (p) => (p.error ? (retriable(p) ? "empty" : "error") : "part")
                     for (const p of cur.held) {
                       const k = relay(p)
                       if (k === "empty") {
@@ -6731,14 +6816,14 @@ const makePlugin = (site) => async ({ client, directory }) => {
                         break
                       }
                       if (k === "error") {
+                        if (TURN_CODES.has(String(p.code))) v3TurnEnded = true
                         yield p
                         terminal = true
                         break
                       }
                       if (k === "part") {
-                        if (p.reasoning) quiet = false
-                        if (p.text || p.call) emitted = true
-                        yield p
+                        const q = relayPart(p)
+                        if (q) yield q
                       }
                     }
                     if (!emptyErr && !terminal && !cur.done) {
@@ -6752,18 +6837,20 @@ const makePlugin = (site) => async ({ client, directory }) => {
                           break
                         }
                         if (k === "error") {
+                          if (TURN_CODES.has(String(p.code))) v3TurnEnded = true
                           yield p
                           terminal = true
                           break
                         }
                         if (k === "part") {
-                          if (p.text || p.call) emitted = true
-                          yield p
+                          const q = relayPart(p)
+                          if (q) yield q
                         }
                       }
                     }
                   } catch (e) {
                     if (ac.signal.aborted) return
+                    v3TurnEnded = true
                     yield { error: `Trae's agent task stream failed (${e?.message ?? e})`, code: "turn_stream_failed" }
                     return
                   } finally {
@@ -6772,23 +6859,27 @@ const makePlugin = (site) => async ({ client, directory }) => {
                   if (terminal || !emptyErr) return
                   say(`ended its turn empty (code=${emptyErr.code}); ${triesLeft > 0 && !ac.signal.aborted ? "asking again" : "giving up"}`)
                   if (ac.signal.aborted || triesLeft <= 0) {
+                    v3TurnEnded = true
                     yield emptyErr
                     return
                   }
                   triesLeft -= 1
-                  if (quiet || cur.held.some((p) => p.reasoning) || cur.done) quiet = true
+                  reasoning.retry()
                   const next = await startTask(1)
                   if (next.none) {
+                    v3TurnEnded = true
                     yield emptyErr
                     return
                   }
                   if (next.unsent) {
                     say(`retry not answered (${next.unsent})`)
+                    v3TurnEnded = true
                     yield { error: `Trae's agent task ended its turn empty (code ${emptyErr.code}), and its retry wasn't answered (${next.unsent})`, code: "turn_retry_failed" }
                     return
                   }
                   if (next.refused) {
                     say(`retry refused ${next.refused.status} code=${next.refused.code} message=${JSON.stringify(next.refused.message)}`)
+                    v3TurnEnded = true
                     yield { error: `Trae's agent task ended its turn empty (code ${emptyErr.code}), and its retry was refused (${next.refused.status} code ${next.refused.code}): ${next.refused.message}`, code: "turn_retry_refused" }
                     return
                   }
@@ -6807,9 +6898,12 @@ const makePlugin = (site) => async ({ client, directory }) => {
             if (v3able && Date.now() - (onV3.get(who) ?? -Infinity) < V3_HOLD) {
               const out = await askV3()
               if (out?.ok) return out
+              // an answered turn that ended in its own error (cut, empty,
+              // retry failed) is the answer: don't fall back to the chat
+              if (v3TurnEnded && out) return out
               // the task refusing this request (a model it doesn't have)
               // says nothing of the account: it still goes to the task first
-              if (v3Asked && !taskRefusedRequest(v3Why, site)) onV3.delete(who)
+              if (v3Asked && !v3TurnEnded && !taskRefusedRequest(v3Why, site)) onV3.delete(who)
             }
             const askedFrom = Date.now()
             const askedBefore = askedAt.get(who)
@@ -6989,6 +7083,7 @@ const makePlugin = (site) => async ({ client, directory }) => {
                 refusals.delete(who)
                 return out
               }
+              if (v3TurnEnded && out) return out
             }
             if (why?.plan != null && last.status !== 401) {
               // the model this plan doesn't have: kept out of this account's
@@ -7038,8 +7133,8 @@ const makePlugin = (site) => async ({ client, directory }) => {
         }
       },
       methods: [
-        { type: "oauth", label: `${site.name} account (browser)`, authorize: () => browserSignIn(site, { directory }) },
-        { type: "oauth", label: `${site.name} enterprise account (browser)`, authorize: () => browserSignIn(site, { enterprise: true, directory }) },
+        { type: "oauth", label: `${site.name} account (browser)`, authorize: () => browserSignIn(site) },
+        { type: "oauth", label: `${site.name} enterprise account (browser)`, authorize: () => browserSignIn(site, { enterprise: true }) },
       ],
       // two sign-ins are one account when they name the same Trae user id
       // (uid): a file's label and a browser sign-in's name for one account
@@ -7073,4 +7168,4 @@ export const TraeGlobalAuthPlugin = makePlugin(SITES["trae-global"])
 // refused token after them (plugins#1909).
 const SETTLE_MS = [250, 500, 750]
 
-export const _internal = { settleMs: SETTLE_MS, chatModel, cutFinish, ending, TRAE_CUT, continued, addUsage, GO_ON, THINK_ON, reasoned, CUT_ROUNDS, THOUGHT_ROUNDS, tune, ownClient, clientStoragePaths, clientDevice, clientProfiles, deviceNote, clientDecode, thisMachine, traeHost, accountOf, HOSTS: SITES["trae-cn"].hosts, MODELS: SITES["trae-cn"].models, TextTools, NativeCalls, looseJSON, glmCall, nameCall, toolNamed, unwrapped, traeMessages, chatBody, nativeTools, moonshotSchema, credits, nextCheckIn, drainedOf, dollarUsageOf, seatPoolOf, seatSpentOf, paygoSpentOf, seatTokenPoolOf, tokenBilled, tokenSeatOf, entResetOf, isEnterprise, yuan, whenOf, newDevice, ugDevice, chatDevice, proofOf, SITES, SESSION, conversationID, LEVELS, levelsOf, variantsOf, effortOf, offered, traeRateOf, directOf, directBody, directParts, directRefused, turnBilling, BILLING_WAIT, twinId, identityOf, identitiesOf, askTrae, askTries, askWait, gatewayFailed, pause, readWithin, until, streamHead, streamIdle, Quiet, tokensOf, importEntriesIn, importTraeAccounts, IMPORT_FROM, jwtClaims, starHint, page }
+export const _internal = { settleMs: SETTLE_MS, chatModel, cutFinish, ending, TRAE_CUT, continued, addUsage, GO_ON, THINK_ON, reasoned, CUT_ROUNDS, THOUGHT_ROUNDS, tune, ownClient, clientStoragePaths, clientDevice, clientProfiles, deviceNote, clientDecode, thisMachine, traeHost, accountOf, HOSTS: SITES["trae-cn"].hosts, MODELS: SITES["trae-cn"].models, TextTools, NativeCalls, looseJSON, glmCall, nameCall, toolNamed, unwrapped, traeMessages, chatBody, nativeTools, moonshotSchema, credits, nextCheckIn, drainedOf, dollarUsageOf, seatPoolOf, seatSpentOf, paygoSpentOf, seatTokenPoolOf, tokenBilled, tokenSeatOf, entResetOf, isEnterprise, yuan, whenOf, newDevice, ugDevice, chatDevice, proofOf, SITES, SESSION, conversationID, LEVELS, levelsOf, variantsOf, effortOf, offered, traeRateOf, directOf, directBody, directParts, directRefused, turnBilling, BILLING_WAIT, twinId, identityOf, identitiesOf, askTrae, askTries, askWait, gatewayFailed, pause, readWithin, until, streamHead, streamIdle, Quiet, tokensOf, importEntriesIn, importTraeAccounts, IMPORT_FROM, jwtClaims, starHint, page, sse, promptBytesOf, reasoningDeduper }

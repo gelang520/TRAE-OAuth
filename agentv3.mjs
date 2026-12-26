@@ -406,23 +406,26 @@ function variablesOf(a, model, prompt, system, now) {
 // client as a tool call.
 const AVAILABLE_TOOL_SLOTS = 16
 const PLACEHOLDER_PREFIX = "__trae_client_tool_slot_"
-function availableToolList(tools) {
-  const names = []
+// slotNamesOf takes the names the task lists and returns them all (deduped)
+// plus the placeholder slots appended to reach AVAILABLE_TOOL_SLOTS. Both
+// availableToolList and v3Parts read the slots from here, so the calls
+// v3Parts drops are exactly the placeholders the task was sent.
+function slotNamesOf(names) {
   const seen = new Set()
-  for (const server of tools.list) for (const tool of server.tools) {
-    const name = tool.full_label || tool.name
-    if (name && !seen.has(name)) {
-      seen.add(name)
-      names.push(name)
-    }
-  }
-  for (let i = 0; names.length < AVAILABLE_TOOL_SLOTS; i++) {
+  for (const name of names) if (name && !seen.has(name)) seen.add(name)
+  const slots = []
+  for (let i = 0; seen.size < AVAILABLE_TOOL_SLOTS; i++) {
     const name = `${PLACEHOLDER_PREFIX}${i}`
     if (seen.has(name)) continue
     seen.add(name)
-    names.push(name)
+    slots.push(name)
   }
-  return names
+  return { all: [...seen], slots }
+}
+function availableToolList(tools) {
+  const names = []
+  for (const server of tools.list) for (const tool of server.tools) names.push(tool.full_label || tool.name)
+  return slotNamesOf(names).all
 }
 
 // user_input is what Trae CN gates on: 403 4011 access_rejected [U002] once
@@ -790,8 +793,16 @@ async function* visible(events, hasTools) {
 // TextTools, the chat's own reader, takes those out as the text streams, and
 // leaves an example in a code fence or backticks as it is. With no tool to
 // call, the text is the answer as it stands.
-export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, offered = offeredOf({ tools }) }) {
+export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, offered = offeredOf({ tools }) } = {}) {
   const declared = new Set((Array.isArray(tools) ? tools : []).map((t) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean))
+  // the placeholder slots this task actually has: computed as toolsOf and
+  // availableToolList do (the task lists toolLabel'd offered names), so a
+  // real tool whose name happens to start with the placeholder prefix is
+  // kept, not dropped
+  const offeredNames = (Array.isArray(offered) ? offered : []).map((fn) => String(fn?.name ?? "")).filter(Boolean)
+  const listedDeclared = new Set(offeredNames)
+  const slotSet = new Set(slotNamesOf(offeredNames.map((name) => toolLabel(name, listedDeclared))).slots)
+  const isSlot = (name) => slotSet.has(String(name ?? ""))
   const calls = new Map()
   const counts = []
   let finish = ""
@@ -869,9 +880,9 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
   const out = []
   const bare = []
   const push = (id, name, args, to = out) => {
-    if (String(name ?? "").startsWith(PLACEHOLDER_PREFIX)) return
+    if (isSlot(name)) return
     const u = declaredCall(unwrapCall(name, args, declared), declared, offered)
-    if (u.name && !u.name.startsWith(PLACEHOLDER_PREFIX)) to.push({ id, name: u.name, arguments: JSON.stringify(u.args) })
+    if (u.name && !isSlot(u.name)) to.push({ id, name: u.name, arguments: JSON.stringify(u.args) })
   }
   for (const c of calls.values()) {
     const args = mergeArgs(c.pieces)
@@ -888,7 +899,7 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
     } catch {}
     // arguments that aren't JSON go on as the model wrote them, as the chat's do
     if (args && typeof args === "object" && !Array.isArray(args)) push(callId(), c.name, args)
-    else if (!String(c.name ?? "").startsWith(PLACEHOLDER_PREFIX)) out.push({ id: callId(), name: c.name, arguments: c.arguments })
+    else if (!isSlot(c.name)) out.push({ id: callId(), name: c.name, arguments: c.arguments })
   }
   // the client's own tool called by the bare name, in a turn that calls
   // nothing else: without it the turn would end there, the call lost. In one

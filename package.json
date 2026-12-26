@@ -1,6 +1,6 @@
 {
   "name": "trae-oauth",
-  "version": "0.2.99",
+  "version": "0.2.100",
   "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — self-maintained fork of @magpie-community/opencode-trae-auth with fixes for 4011 access_rejected, the available_tool_list gate, agent-v3 tool calls and long-context prompts.",
   "type": "module",
   "main": "./opencode.mjs",
