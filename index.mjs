@@ -1078,11 +1078,33 @@ async function renewal(a, site) {
 
 // ---- the browser sign-in --------------------------------------------------------
 
-const page = (ok, title, text) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>
+const STAR_HINT_URL = "https://github.com/mojingjing-git/TRAE-OAuth"
+
+// starHint says where to star the plugin on the sign-in success page, once
+// per config directory: the marker is written when the page is handed out,
+// so later sign-ins don't ask again.
+function starHint(directory) {
+  if (!directory) return ""
+  const marker = join(directory, ".star-hinted")
+  try {
+    readFileSync(marker, "utf8")
+    return ""
+  } catch {}
+  try {
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(marker, new Date().toISOString())
+  } catch {
+    return ""
+  }
+  return `<p class="star">If TRAE-OAuth is useful to you, a ⭐ on GitHub helps: <a href="${STAR_HINT_URL}" target="_blank" rel="noopener">mojingjing-git/TRAE-OAuth</a></p>`
+}
+
+const page = (ok, title, text, extra = "") => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>
 <style>body{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#f6f6f4;color:#222}
 @media(prefers-color-scheme:dark){body{background:#1c1c1c;color:#eee}}main{max-width:420px;padding:24px}h1{font-size:20px;margin:0 0 8px}p{margin:0;opacity:.75}
+.star{margin-top:16px;padding-top:12px;border-top:1px solid rgba(128,128,128,.25)}.star a{color:#2a9d58;font-weight:600;text-decoration:none}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:${ok ? "#2a9d58" : "#d1453b"}}</style>
-<main><h1><span class="dot"></span>${title}</h1><p>${String(text).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c])}</p></main>`
+<main><h1><span class="dot"></span>${title}</h1><p>${String(text).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c])}</p>${extra}</main>`
 
 // signedIn reads trae.cn's callback: userJwt (the token pair) and userInfo
 // (the account), or, from its older page, a refresh token alone, which is
@@ -1148,7 +1170,7 @@ async function signedIn(q, device, site, { enterprise = false } = {}) {
 // or the tenant's SSO has to start on the console (@yalifesign on X). The
 // console's page calls back with userJwt, userInfo, refreshToken and host
 // (its own Api host), which signedIn reads as before.
-async function browserSignIn(site, { enterprise = false } = {}) {
+async function browserSignIn(site, { enterprise = false, directory } = {}) {
   const device = newDevice(site)
   const trace = randomUUID()
   let over = false
@@ -1180,7 +1202,7 @@ async function browserSignIn(site, { enterprise = false } = {}) {
     try {
       const s = await signedIn(q, device, site, { enterprise })
       finish({ ...toAuth(s, site), type: "success" })
-      html(page(true, "You're signed in", `${s.name || s.uid || `Your ${site.name} account`} is signed in. You can close this tab.`))
+      html(page(true, "You're signed in", `${s.name || s.uid || `Your ${site.name} account`} is signed in. You can close this tab.`, starHint(directory)))
     } catch (e) {
       finish({ type: "failed", error: e.message })
       html(page(false, "Sign-in didn't finish", e.message))
@@ -5415,7 +5437,7 @@ function dollarUsageOf(v) {
 
 // ---- the plugin ---------------------------------------------------------------------
 
-const makePlugin = (site) => async ({ client }) => {
+const makePlugin = (site) => async ({ client, directory }) => {
   // renewals under way, one to a refresh token (Trae spends it once), and
   // the last each account got here, so a sign-in from before it is given
   // that one rather than spending the token again
@@ -7016,8 +7038,8 @@ const makePlugin = (site) => async ({ client }) => {
         }
       },
       methods: [
-        { type: "oauth", label: `${site.name} account (browser)`, authorize: () => browserSignIn(site) },
-        { type: "oauth", label: `${site.name} enterprise account (browser)`, authorize: () => browserSignIn(site, { enterprise: true }) },
+        { type: "oauth", label: `${site.name} account (browser)`, authorize: () => browserSignIn(site, { directory }) },
+        { type: "oauth", label: `${site.name} enterprise account (browser)`, authorize: () => browserSignIn(site, { enterprise: true, directory }) },
       ],
       // two sign-ins are one account when they name the same Trae user id
       // (uid): a file's label and a browser sign-in's name for one account
@@ -7051,4 +7073,4 @@ export const TraeGlobalAuthPlugin = makePlugin(SITES["trae-global"])
 // refused token after them (plugins#1909).
 const SETTLE_MS = [250, 500, 750]
 
-export const _internal = { settleMs: SETTLE_MS, chatModel, cutFinish, ending, TRAE_CUT, continued, addUsage, GO_ON, THINK_ON, reasoned, CUT_ROUNDS, THOUGHT_ROUNDS, tune, ownClient, clientStoragePaths, clientDevice, clientProfiles, deviceNote, clientDecode, thisMachine, traeHost, accountOf, HOSTS: SITES["trae-cn"].hosts, MODELS: SITES["trae-cn"].models, TextTools, NativeCalls, looseJSON, glmCall, nameCall, toolNamed, unwrapped, traeMessages, chatBody, nativeTools, moonshotSchema, credits, nextCheckIn, drainedOf, dollarUsageOf, seatPoolOf, seatSpentOf, paygoSpentOf, seatTokenPoolOf, tokenBilled, tokenSeatOf, entResetOf, isEnterprise, yuan, whenOf, newDevice, ugDevice, chatDevice, proofOf, SITES, SESSION, conversationID, LEVELS, levelsOf, variantsOf, effortOf, offered, traeRateOf, directOf, directBody, directParts, directRefused, turnBilling, BILLING_WAIT, twinId, identityOf, identitiesOf, askTrae, askTries, askWait, gatewayFailed, pause, readWithin, until, streamHead, streamIdle, Quiet, tokensOf, importEntriesIn, importTraeAccounts, IMPORT_FROM, jwtClaims }
+export const _internal = { settleMs: SETTLE_MS, chatModel, cutFinish, ending, TRAE_CUT, continued, addUsage, GO_ON, THINK_ON, reasoned, CUT_ROUNDS, THOUGHT_ROUNDS, tune, ownClient, clientStoragePaths, clientDevice, clientProfiles, deviceNote, clientDecode, thisMachine, traeHost, accountOf, HOSTS: SITES["trae-cn"].hosts, MODELS: SITES["trae-cn"].models, TextTools, NativeCalls, looseJSON, glmCall, nameCall, toolNamed, unwrapped, traeMessages, chatBody, nativeTools, moonshotSchema, credits, nextCheckIn, drainedOf, dollarUsageOf, seatPoolOf, seatSpentOf, paygoSpentOf, seatTokenPoolOf, tokenBilled, tokenSeatOf, entResetOf, isEnterprise, yuan, whenOf, newDevice, ugDevice, chatDevice, proofOf, SITES, SESSION, conversationID, LEVELS, levelsOf, variantsOf, effortOf, offered, traeRateOf, directOf, directBody, directParts, directRefused, turnBilling, BILLING_WAIT, twinId, identityOf, identitiesOf, askTrae, askTries, askWait, gatewayFailed, pause, readWithin, until, streamHead, streamIdle, Quiet, tokensOf, importEntriesIn, importTraeAccounts, IMPORT_FROM, jwtClaims, starHint, page }

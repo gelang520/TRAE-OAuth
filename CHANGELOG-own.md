@@ -1,7 +1,7 @@
 # trae-oauth — 自建维护版
 
 基于 `@magpie-community/opencode-trae-auth@0.2.97`（MIT，作者已表示不再继续更新）。
-本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.98`。
+本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.99`。
 相对上游的完整改动见 `patches.diff`。
 
 ## 加载
@@ -30,6 +30,11 @@ Magpie 以本地路径加载本目录（spec 为目录绝对路径），provider
   未吐出 text/call 前可重试（`V3_EMPTY_RETRIES=2`），已吐出后按错误内联返回，避免重复输出。
 - 安全/健壮性：企业直连端点仅允许 `https:`（或 loopback `http:`）；
   SSE 单行/单事件上限 4 MB，防止异常上游无界内存增长。
+
+### 2. OAuth 成功页 star 提示（0.2.99）
+- 网页 OAuth 回调成功页（`You're signed in`）追加一行 GitHub star 提示；
+  在插件配置目录写 `.star-hinted` 标记，只提示一次，失败页不提示。
+- Magpie 的 `client.tui.showToast` 只写日志、不弹 UI，所以提示放在浏览器回调成功页。
 
 ## 审计后暂未处理的已知项（后续可选）
 
