@@ -464,7 +464,17 @@ export function v3Body(req, a, model, { conv = "", effort = "", now = new Date()
   // the system prompt rides in the prompt: Trae drops raw_rules past its
   // size limit (a coding agent's system prompt, a classifier's rules) and
   // reads custom_agent_prompt for no solo_agent task
-  const prompt = flat.system ? `${flat.system}\n\n${flat.prompt ?? ""}` : String(flat.prompt ?? "")
+  const basePrompt = flat.system ? `${flat.system}\n\n${flat.prompt ?? ""}` : String(flat.prompt ?? "")
+  // a client with no sub-agent tool of its own has no one to answer a Trae
+  // Task (sub-agent) call, and Trae's cloud doesn't run it either (seen
+  // 2026-12-27: the call comes back with require_local_execution false and
+  // the turn ends at once). The model sees Trae's built-in Task/Agent in its
+  // tool list and reaches for them, and a call nobody answers only wastes
+  // the turn, so the note says plainly that they can't run here
+  const noSubagent = !offeredOf(req).some((fn) => STARTS_AGENT.test(fn.name))
+  const prompt = noSubagent
+    ? `${basePrompt}\n\n[Environment note] No sub-agent tool is available in this session: Trae's built-in Task and Agent tools cannot run here and a call to them returns nothing. Do not call Task or Agent; do the work yourself with the tools you have, and say plainly if you cannot finish instead of promising to delegate.`
+    : basePrompt
   const imgQuery = imageIds.map((image_id) => ({ type: "image", data: { image_id } }))
   const makeUi = (shown) => ({
     id: randomBytes(12).toString("hex"),
@@ -949,6 +959,7 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
   }
   const out = []
   const bare = []
+  let cloudTaskLost = false
   const push = (id, name, args, to = out) => {
     if (isSlot(name)) {
       diag.drop.push({ why: "slot", name: String(name ?? "") })
@@ -989,9 +1000,19 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
   if (!out.length && cloudTasks.size) {
     const ran = diag.sub > 0 || diag.tc.some((t) => t.parent)
     if (!ran) {
-      for (const c of cloudTasks.values()) push(c.id, c.name, mergeArgs(c.pieces))
+      for (const c of cloudTasks.values()) {
+        const args = mergeArgs(c.pieces)
+        const u = declaredCall(unwrapCall(c.name, args, declared), declared, offered)
+        // only a client tool of its own (its sub-agent tool) answers the
+        // call; a raw Task is not handed on: a client that has no such tool
+        // answers "unsupported call", and the model calls it again (seen
+        // 2026-12-27: four times, until the turn was aborted)
+        if (u.name && declared.has(u.name)) push(c.id, c.name, args)
+        else diag.drop.push({ why: "cloud-task-unmapped", name: u.name })
+      }
       if (out.length) diag.drop.push({ why: "cloud-task-forwarded", n: out.length })
     } else diag.drop.push({ why: "cloud-task-ran", n: cloudTasks.size })
+    cloudTaskLost = !out.length && !ran
   }
   // the client's own tool called by the bare name, in a turn that calls
   // nothing else: without it the turn would end there, the call lost. In one
@@ -999,6 +1020,14 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
   if (!out.length) {
     out.push(...bare)
     if (bare.length) diag.drop.push({ why: "bare-used", n: bare.length })
+  }
+  if (!out.length && cloudTaskLost && text) {
+    diag.drop.push({ why: "cloud-task-lost" })
+    yield {
+      error: "Trae's agent task called its own Task (sub-agent) tool, and this client has no sub-agent tool to answer it",
+      code: "trae_task_unavailable",
+    }
+    return
   }
   if (!out.length && !text) {
     diag.drop.push({ why: "none-said" })
