@@ -13,6 +13,7 @@ import { createDecipheriv, createHash, generateKeyPairSync, randomBytes, randomU
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { flatten, offeredOf, seal, uploadImage, v3Body, v3Headers, v3Parts, V3_PATH } from "./agentv3.mjs"
+import { isV5Overflow, v5DefaultModeType, v5Events, v5Images, v5MaxBytes, v5ModelAlias, v5OverflowMode, v5PromptBytes, v5Request, v5Status } from "./v5bridge.mjs"
 import { createServer, STATUS_CODES } from "node:http"
 import { homedir, release, version as osVersion } from "node:os"
 import { dirname, join } from "node:path"
@@ -2935,6 +2936,7 @@ async function* sse(stream) {
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i).replace(/\r$/, "")
         buf = buf.slice(i + 1)
+        if (Buffer.byteLength(line, "utf8") > SSE_LINE_MAX) throw new Error("Trae's event stream sent an oversized line")
         if (!line) {
           yield* flush()
           continue
@@ -4722,6 +4724,9 @@ function failure(site, status, code, message, ctx = "") {
   if (status === 401 || lapsedCode(code, site) || (status === 403 && lapsedWords.test(message))) {
     return errorResponse(401, `${site.realm}'s sign-in has expired (${message}); sign in again`, "expired")
   }
+  if (isV5Overflow(code)) {
+    return errorResponse(400, `${site.realm}: ${message}${code ? ` (code ${code})` : ""}`, null, {}, { type: "invalid_request_error", code: "context_length_exceeded" })
+  }
   if (status === 429 || quotaCode(code) || (status === 403 && quotaWords.test(message))) return errorResponse(429, `${site.realm}: ${message}`)
   return errorResponse(status >= 400 ? status : 502, `${site.realm}: ${message}${code ? ` (code ${code})` : ""}${ctx ? `; ${ctx}` : ""}`)
 }
@@ -4761,7 +4766,7 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
     let usage = null
     let finish = ""
     for await (const p of it) {
-      if (p.error) return failure(site, 502, p.code, p.error)
+      if (p.error) return failure(site, v5Status(p.code, 502), p.code, p.error)
       if (p.text) text += p.text
       if (p.reasoning) reasoning += p.reasoning
       if (p.call) calls.push(p.call)
@@ -4784,7 +4789,11 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
   // stream is closed whatever happens, and an agent that goes away stops
   // the reading of Trae's. The realm answering names itself, so a Global
   // account's failure reads as Trae Global's
-  const error = (message, code = null) => enc.encode(`data: ${JSON.stringify({ error: { message: `${site.realm}: ${message}`, type: "api_error", code } })}\n\n`)
+  const error = (message, code = null) => enc.encode(`data: ${JSON.stringify({
+    error: isV5Overflow(code)
+      ? { message: `${site.realm}: ${message}`, type: "invalid_request_error", code: "context_length_exceeded" }
+      : { message: `${site.realm}: ${message}`, type: "api_error", code },
+  })}\n\n`)
   let gone = false
   let keep = null
   const stream = new ReadableStream({
@@ -4897,7 +4906,7 @@ const planOfText = (text) => {
 // so 1005 {"plan":2} isn't lost behind the last function's 4001
 // (plugins#1501). A 1005 naming no plan is kept no longer than before: a
 // function may give it for a model it doesn't serve.
-const keptRefusal = (why, next) => (why?.plan != null && next.plan == null ? why : next)
+const keptRefusal = (why, next) => (!isV5Overflow(next.code) && why?.plan != null && next.plan == null ? why : next)
 
 // PLAN_NAMES are the identities as Trae's site names the plans
 const PLAN_NAMES = { 0: "Free", 1: "Pro", 2: "Pro+", 3: "Ultra", 4: "Trial", 5: "Lite", 100: "Express" }
@@ -4986,6 +4995,12 @@ const enterpriseDetail = (m) => devModel(m) ?? (Array.isArray(m?.model_detail_li
 // keeps the bare name, which is what a request for it asked before.
 const TWIN = "//"
 const twinId = (m) => (String(m?.provider || enterpriseDetail(m)?.provider || "").trim() || "enterprise") + TWIN + String(m?.config_name ?? "")
+// Hidden Trae CN entries that are not chat models (auto-routing channels and
+// sub-agent models refused by v5/generate).
+const TRAE_CN_INTERNAL = new Set([
+  "glm-4.6-auto", "minimax-m2-auto", "minimax-m2.1-auto",
+  "browser_use_subagent", "explore_sub_agent_v2", "file_search_agent", "sagitta",
+])
 function chatModel(m, site) {
   const id = String(m?.config_name ?? "")
   if (!id) return false
@@ -4998,6 +5013,7 @@ function chatModel(m, site) {
   // pay-as-you-go twins of another entry (gemini-3.1-pro vs -paygo/-auto,
   // the search_agent family), not entries to pick by hand
   if (site?.hidesInvisible && m.is_invisible_to_user === true) return false
+  if (site?.id === "trae-cn" && m.is_invisible_to_user === true && TRAE_CN_INTERNAL.has(id)) return false
   return true
 }
 
@@ -5519,6 +5535,27 @@ const makePlugin = (site) => async ({ client }) => {
   // its chats go to the task first, and llm_utils_chat is asked again
   // after, in case Trae lets it chat there again.
   const onV3 = new Map()
+  // Per-(cfg, fn) bounded TTL caches (1h, max 256 entries) for v5 mode_type
+  // downgrade and 5900000 function misses, preventing repeated 500s without
+  // leaking a downgrade across functions or locking for the process lifetime.
+  const V5_CACHE_TTL = 60 * 60 * 1000
+  const V5_CACHE_MAX = 256
+  const v5Mode0 = new Map()
+  const v5FnMiss = new Map()
+  const v5CacheHas = (map, key) => {
+    const at = map.get(key)
+    if (at == null) return false
+    if (Date.now() - at >= V5_CACHE_TTL) {
+      map.delete(key)
+      return false
+    }
+    return true
+  }
+  const v5CacheSet = (map, key) => {
+    map.delete(key)
+    map.set(key, Date.now())
+    if (map.size > V5_CACHE_MAX) map.delete(map.keys().next().value)
+  }
   // the chat function whose model list has each model, and the __dev
   // model it names there
   const listedBy = new Map()
@@ -6595,25 +6632,6 @@ const makePlugin = (site) => async ({ client }) => {
             // (clientOf; read for above)
             const askAs = clientOf.get(base) ?? null
             const sees = sight.get(base) ?? (site.models[base]?.modalities?.input?.includes("image") ?? true)
-            // A prompt past TRAE_PROMPT_MAX is refused by Trae CN with the
-            // same 4011 it uses for third-party apps; said as an OpenAI
-            // context_length_exceeded 400 instead, magpie reads an overflow:
-            // it asks a group member with room, and rests no account here.
-            // Measured on Trae CN only; other sites go on as they always did.
-            // Checked here, once the model's `sees` is known, so the bytes
-            // match what askV3's flatten() sees.
-            if (site.id === "trae-cn") {
-              const promptBytes = promptBytesOf(req.messages, sees)
-              if (promptBytes > TRAE_PROMPT_MAX) {
-                return errorResponse(
-                  400,
-                  `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${TRAE_PROMPT_MAX} bytes this model takes here`,
-                  null,
-                  {},
-                  { code: "context_length_exceeded" },
-                )
-              }
-            }
             // the levels the base model takes, from the entry its lists gave
             // it: what the request's effort is sent as, and left out when the
             // model has no entry for it. An entry naming levels this build
@@ -6666,6 +6684,42 @@ const makePlugin = (site) => async ({ client }) => {
               if (out) {
                 out.headers.set("X-Magpie-Sign-In", signIn)
                 return out
+              }
+            }
+            // Enterprise Trae CN seats bill on console.enterprise.trae.cn
+            // (and enterprise built-in models use config_source=2), so v5
+            // (which always posts to api5-normal.mchost.guru with
+            // config_source=1) is strictly restricted to consumer Trae CN
+            // preset models. Set TRAE_TRANSPORT=v3 to force legacy agent-v3.
+            const v3ModeForced = String(process.env.TRAE_TRANSPORT ?? "").trim().toLowerCase() === "v3"
+            const v5Allowed = site.id === "trae-cn" && !isEnterprise(a, site) && !enterpriseModel(entry) && !!site.hosts.billing && !v3ModeForced
+            // Precheck prompt byte ceiling before uploading images or hitting
+            // upstream, so oversized prompts fail over to another routing-group
+            // member as OpenAI 400 context_length_exceeded without account cooldown.
+            if (v5Allowed) {
+              if (v5OverflowMode() === "error") {
+                const promptBytes = v5PromptBytes(req.messages, sees)
+                const maxBytes = v5MaxBytes()
+                if (promptBytes > maxBytes) {
+                  return errorResponse(
+                    400,
+                    `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${maxBytes} bytes Trae CN v5 accepts`,
+                    signIn,
+                    {},
+                    { type: "invalid_request_error", code: "context_length_exceeded" },
+                  )
+                }
+              }
+            } else if (site.id === "trae-cn" && !isEnterprise(a, site)) {
+              const promptBytes = promptBytesOf(req.messages, sees)
+              if (promptBytes > TRAE_PROMPT_MAX) {
+                return errorResponse(
+                  400,
+                  `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${TRAE_PROMPT_MAX} bytes this model takes here`,
+                  signIn,
+                  {},
+                  { type: "invalid_request_error", code: "context_length_exceeded" },
+                )
               }
             }
             // Trae CN's agent task (agentv3.mjs), asked as the account's
@@ -6895,7 +6949,10 @@ const makePlugin = (site) => async ({ client }) => {
               out.headers.set("X-Magpie-Sign-In", "renewed")
               return out
             }
-            if (v3able && Date.now() - (onV3.get(who) ?? -Infinity) < V3_HOLD) {
+            // When TRAE_TRANSPORT=v3 is forced, go directly to askV3() rather
+            // than burning a dead llm_utils_chat round-trip first. In default
+            // v5 mode, do not let a stale onV3 entry preempt v5.
+            if (v3able && (v3ModeForced || (!v5Allowed && Date.now() - (onV3.get(who) ?? -Infinity) < V3_HOLD))) {
               const out = await askV3()
               if (out?.ok) return out
               // an answered turn that ended in its own error (cut, empty,
@@ -6903,15 +6960,37 @@ const makePlugin = (site) => async ({ client }) => {
               if (v3TurnEnded && out) return out
               // the task refusing this request (a model it doesn't have)
               // says nothing of the account: it still goes to the task first
-              if (v3Asked && !v3TurnEnded && !taskRefusedRequest(v3Why, site)) onV3.delete(who)
+              if (!v3ModeForced && v3Asked && !v3TurnEnded && !taskRefusedRequest(v3Why, site)) onV3.delete(who)
             }
             const askedFrom = Date.now()
             const askedBefore = askedAt.get(who)
             askedAt.set(who, askedFrom)
+            let v5absent = false
             for (let round = 0; round < 2; round++) {
               const host = hostOf(a)
               let refused = false
-              fns: for (const fn of [...new Set(fns)]) {
+              const fnOrder = v5Allowed && fns.includes("solo_agent") ? ["solo_agent", ...fns.filter((f) => f !== "solo_agent")] : fns
+              let v5ids = null
+              const imagesUp = async (dev, say) => {
+                const up = AbortSignal.any([ac.signal, AbortSignal.timeout(UPLOAD_WAIT)])
+                try {
+                  return await v5Images(req.messages, (image) => uploadImage(dev, site, image, { signal: up }))
+                } catch (e) {
+                  if (ac.signal.aborted) throw e
+                  say(`an image wasn't uploaded (${e?.message ?? e})`)
+                  return new Map()
+                }
+              }
+              const v5BaseCfg = v5ModelAlias(base)
+              const buildFnList = () => {
+                const ordered = [...new Set(v5Allowed && !v5absent ? fnOrder : fns)]
+                if (!v5Allowed || v5absent) return ordered
+                const active = ordered.filter((f) => !v5CacheHas(v5FnMiss, `${v5BaseCfg}|${f}`))
+                return active.length ? active : ordered
+              }
+              let activeFns = buildFnList()
+              fns: for (let fi = 0; fi < activeFns.length; fi++) {
+                const fn = activeFns[fi]
                 tried.push(fn)
                 const sent = chatBody(req, fn, named?.fn === fn || max ? named.name : "", named?.fn === fn || max ? named.most : 0, max, session, sees, levels, entry)
                 // the stored device, unless its derived device has already
@@ -6945,25 +7024,87 @@ const makePlugin = (site) => async ({ client }) => {
                   return false
                 }
                 device: for (;;) {
+                let modeTried0 = false
+                mode: for (;;) {
                 const rid = randomUUID()
-                debugSent(host + "/api/agent/v3/llm_utils_chat", rid, sent)
-                // an ask that never became an answer throws, as one that never
-                // reached Trae always has: the turn is not told a model failed
-                // when the way to it did
-                const ask = await askTrae(host + "/api/agent/v3/llm_utils_chat", {
+                const v5say = (m) => { if (traeDebug()) console.error(`trae debug: request ${rid} v5 ${m}`) }
+                const v5able = v5Allowed && !v5absent
+                if (v5able && sees) v5ids ??= await imagesUp(dev, v5say)
+                const v5CfgKey = v5ModelAlias(sent.config_name || req.model)
+                const v5CacheKey = `${v5CfgKey}|${fn}`
+                const requestedModeType = modeTried0 || v5CacheHas(v5Mode0, v5CacheKey) ? 0 : v5DefaultModeType()
+                const v5 = v5able ? v5Request(req, dev, site, sent.config_name || req.model, { effort: effortOf(levels, req.reasoning_effort ?? req.reasoningEffort) || "", sees, imageIds: v5ids, fn, log: v5say, modeType: requestedModeType }) : null
+                if (v5?.overflow) {
+                  return errorResponse(
+                    400,
+                    `${site.realm}: prompt is too long: ${v5.bytes} UTF-8 bytes, more than the maximum context length of ${v5.maxBytes} bytes Trae CN v5 accepts`,
+                    signIn,
+                    {},
+                    { type: "invalid_request_error", code: "context_length_exceeded" },
+                  )
+                }
+                if (v5able && !v5) {
+                  return errorResponse(400, `${site.realm}: empty prompt`, signIn)
+                }
+                if (!v5) debugSent(host + "/api/agent/v3/llm_utils_chat", rid, sent)
+                const askLegacyChat = () => askTrae(host + "/api/agent/v3/llm_utils_chat", {
                   method: "POST",
                   headers: ideHeaders(dev, site, { Accept: "text/event-stream", "X-Request-ID": rid }, askAs),
                   body: JSON.stringify(sent),
                   signal: ac.signal,
                 }, { signal: ac.signal, note: rid, open: (body) => parts(sse(body), Array.isArray(req.tools) ? req.tools : []) })
+                let v5on = !!v5
+                let ask = v5
+                  ? await askTrae(v5.url, {
+                      method: "POST",
+                      headers: v5.headers,
+                      body: v5.body,
+                      signal: ac.signal,
+                    }, { signal: ac.signal, note: rid, open: (body) => parts(v5Events(body, { dev, site, v5, req, tools: Array.isArray(req.tools) ? req.tools : [], signal: ac.signal, log: v5say }), Array.isArray(req.tools) ? req.tools : []) })
+                  : await askLegacyChat()
+                if (v5 && ask.res.status === 404) {
+                  ask.res.body?.cancel?.().catch(() => {})
+                  v5on = false
+                  if (!v5absent) {
+                    v5absent = true
+                    const nextFns = buildFnList()
+                    activeFns = nextFns
+                    if (nextFns[0] !== fn) {
+                      fi = -1
+                      continue fns
+                    }
+                    fi = 0
+                  }
+                  debugSent(host + "/api/agent/v3/llm_utils_chat", rid, sent)
+                  ask = await askLegacyChat()
+                } else if (v5) {
+                  debugSent(v5.url, rid, sent)
+                }
                 const res = ask.res
+                const errHost = v5on ? site.hosts.billing : host
+                const canDowngrade = (code, rawStatus) =>
+                  v5on && v5.modeType === 2 && !modeTried0 &&
+                  !isV5Overflow(code) && String(code ?? "") !== "V5_STALL" &&
+                  rawStatus !== 401 && rawStatus !== 404 && rawStatus !== 429 &&
+                  !lapsedCode(code, site) && !quotaCode(code) && !REFUSED.includes(code) && String(code ?? "") !== "1005" &&
+                  (rawStatus === 400 || String(code ?? "") === "5900000" || String(code ?? "") === "4001" || String(code ?? "") === "4023")
                 if (traeDebug()) console.error(`trae debug: request ${rid} answered ${res.status} ${res.headers.get("content-type") ?? ""}`)
                 if (!res.ok) {
                   const text = await res.text()
                   const e = errorOf(text)
                   if (traeDebug()) console.error(`trae debug: request ${rid} function ${fn} refused ${res.status} code=${e.code} message=${JSON.stringify(e.message)}`)
-                  why = keptRefusal(why, { status: res.status, code: e.code, message: e.message || text.trim().slice(0, 300), host, plan: planOfText(text) })
+                  why = keptRefusal(why, { status: v5on ? v5Status(e.code, res.status) : res.status, code: e.code, message: e.message || text.trim().slice(0, 300), host: errHost, plan: planOfText(text) })
                   last = failure(site, why.status, why.code, why.message)
+                  if (v5on && isV5Overflow(e.code)) break fns
+                  if (canDowngrade(e.code, res.status)) {
+                    modeTried0 = true
+                    v5say(`mode_type=2 refused (${res.status} code=${e.code}); retrying mode_type=0 on ${fn}`)
+                    continue mode
+                  }
+                  if (v5on && String(e.code) === "5900000") {
+                    v5CacheSet(v5FnMiss, v5CacheKey)
+                    continue fns
+                  }
                   if (onConsole(host) && consoleRefuses(e.code)) { refused = true; break fns }
                   if (res.status === 400 && wrongFunction(e.code)) continue fns
                   if (flip(e.code)) continue device
@@ -6975,8 +7116,18 @@ const makePlugin = (site) => async ({ client }) => {
                   const body = await res.text()
                   const e = chatError(body)
                   if (traeDebug()) console.error(`trae debug: request ${rid} function ${fn} refused code=${e.code} message=${JSON.stringify(e.message)}`)
-                  why = keptRefusal(why, { status: 502, code: e.code, message: e.message, host, plan: planOfText(body) })
+                  why = keptRefusal(why, { status: v5on ? v5Status(e.code, 502) : 502, code: e.code, message: e.message, host: errHost, plan: planOfText(body) })
                   last = failure(site, why.status, why.code, why.message)
+                  if (v5on && isV5Overflow(e.code)) break fns
+                  if (canDowngrade(e.code, 502)) {
+                    modeTried0 = true
+                    v5say(`mode_type=2 refused in 200 JSON (code=${e.code}); retrying mode_type=0 on ${fn}`)
+                    continue mode
+                  }
+                  if (v5on && String(e.code) === "5900000") {
+                    v5CacheSet(v5FnMiss, v5CacheKey)
+                    continue fns
+                  }
                   if (onConsole(host) && consoleRefuses(e.code)) { refused = true; break fns }
                   if (wrongFunction(e.code)) continue fns
                   if (flip(e.code)) continue device
@@ -6986,28 +7137,33 @@ const makePlugin = (site) => async ({ client }) => {
                 const { held, done } = ask
                 const err = held.find((p) => p.error)
                 if (err) {
+                  it.return?.()
+                  res.body?.cancel?.().catch(() => {})
                   if (traeDebug()) console.error(`trae debug: request ${rid} function ${fn} refused in the stream code=${err.code} message=${JSON.stringify(err.error)} extra=${JSON.stringify(err.extra ?? null)}`)
-                  why = keptRefusal(why, { status: 502, code: err.code, message: err.error, host, plan: err.plan ?? null })
+                  why = keptRefusal(why, { status: v5on ? v5Status(err.code, 502) : 502, code: err.code, message: err.error, host: errHost, plan: err.plan ?? null })
                   last = failure(site, why.status, why.code, why.message)
+                  if (v5on && isV5Overflow(err.code)) break fns
+                  if (canDowngrade(err.code, 502)) {
+                    modeTried0 = true
+                    v5say(`mode_type=2 refused in stream (code=${err.code}); retrying mode_type=0 on ${fn}`)
+                    continue mode
+                  }
+                  if (v5on && String(err.code) === "5900000") {
+                    v5CacheSet(v5FnMiss, v5CacheKey)
+                    continue fns
+                  }
                   if (onConsole(host) && consoleRefuses(err.code)) {
-                    it.return?.()
-                    res.body.cancel?.().catch(() => {})
                     refused = true
                     break fns
                   }
-                  if (wrongFunction(err.code)) {
-                    // another function may take it: this answer's read goes
-                    // with the function it came from, not left hanging
-                    it.return?.()
-                    res.body.cancel?.().catch(() => {})
-                    continue fns
-                  }
-                  if (flip(err.code)) {
-                    it.return?.()
-                    res.body.cancel?.().catch(() => {})
-                    continue device
-                  }
+                  if (wrongFunction(err.code)) continue fns
+                  if (flip(err.code)) continue device
                   break fns
+                }
+                if (v5on) {
+                  if (modeTried0) v5CacheSet(v5Mode0, v5CacheKey)
+                  else if (v5.modeType === 2) v5Mode0.delete(v5CacheKey)
+                  v5FnMiss.delete(v5CacheKey)
                 }
                 if (dev !== a) shaped.add(who)
                 fnOf.set(who, fn)
@@ -7034,11 +7190,6 @@ const makePlugin = (site) => async ({ client }) => {
                   const body = chatBody(again, fn, named?.fn === fn || max ? named.name : "", named?.fn === fn || max ? named.most : 0, max, session, sees, levels, entry)
                   const id = randomUUID()
                   debugSent(host + "/api/agent/v3/llm_utils_chat", id, body)
-                  // a next ask is asked again when it never became an answer,
-                  // as the first one is: nothing has been read of it yet, and
-                  // the stream is kept alive while it waits (tune.keepEvery).
-                  // open is left off: this answer's own stream reads its first
-                  // event, while the request holds the header wait (askTrae)
                   const r = (await askTrae(host + "/api/agent/v3/llm_utils_chat", {
                     method: "POST",
                     headers: ideHeaders(dev, site, { Accept: "text/event-stream", "X-Request-ID": id }, askAs),
@@ -7053,19 +7204,17 @@ const makePlugin = (site) => async ({ client }) => {
                   const p = parts(sse(r.body), Array.isArray(req.tools) ? req.tools : [])
                   return traeDebug() ? debugEnd(id, p, body.max_tokens || 0, cut) : p
                 }
-                // this turn's share of the conversation's record, read when the
-                // answer ends: a stream waits only a little for it, a body as
-                // long as the record may settle
-                const bill = (usage) => turnBilling(a, site, sent.session_id, { usage, signal: ac.signal, wait: req.stream ? BILLING_WAIT.stream : BILLING_WAIT.body })
+                // A v5 turn's settled record is keyed by turn.user_message_id
+                // (its conversation_id is fresh per turn) and supplies both
+                // real cache_read_token and credits_float (PR #3038).
+                const billSession = v5on ? (v5?.obj?.turn?.user_message_id ?? "") : sent.session_id
+                const bill = (usage) => turnBilling(a, site, billSession, { usage, signal: ac.signal, wait: req.stream ? BILLING_WAIT.stream : BILLING_WAIT.body, fresh: !!v5on })
                 const out = await openai(req, cut ? continued(got, sent.max_tokens || 0, cut, more, req.model) : got, () => ac.abort(), site, sent.max_tokens || 0, cut, bill)
-                // a working reply proves the sign-in (even when the refresh
-                // fell back to the token already held and signIn is "kept",
-                // plugins#2749); a non-200 keeps what openai already said
-                // (e.g. "expired" on a mid-stream 1001)
                 if (!out.headers.has("X-Magpie-Sign-In")) {
                   out.headers.set("X-Magpie-Sign-In", out.ok ? "renewed" : signIn)
                 }
                 return out
+                }
                 }
               }
               if (!refused) break
@@ -7074,12 +7223,19 @@ const makePlugin = (site) => async ({ client }) => {
               await save(toAuth(a, site))
               readAt.delete(who)
             }
-            if (v3able && !triedV3 && why && REFUSED.includes(why.code)) {
-              // llm_utils_chat turned the account away with 4011 on every
-              // function and device: its agent task may still answer it
+            // Fall back to agent-v3 only when v5 wasn't available (404), when
+            // running legacy mode and llm_utils_chat returned 4011, or when v5
+            // itself hit access_rejected. Never fall back on normal v5 rate
+            // limits, 4026/4044 overflows, V5_STALL, auth expiry, or 5xx.
+            const shouldFallbackV3 = v3able && !triedV3 && why && (
+              (v5absent && REFUSED.includes(why.code)) ||
+              (!v5Allowed && REFUSED.includes(why.code)) ||
+              (v5Allowed && REFUSED.includes(why.code) && accessRejected.test(why.message || ""))
+            )
+            if (shouldFallbackV3) {
               const out = await askV3()
               if (out?.ok) {
-                onV3.set(who, Date.now())
+                if (!v5Allowed) onV3.set(who, Date.now())
                 refusals.delete(who)
                 return out
               }
@@ -7096,6 +7252,7 @@ const makePlugin = (site) => async ({ client }) => {
               planRefused.set(owner, by)
               last = errorResponse(403, `${site.realm}: the model ${req.model} is not available to this account's plan${planSays(owner, base, entry, identity)} (code ${why.code}, plan ${why.plan}); ${await askedOf(a, base, entry, [...new Set(tried)], why.host)}`)
             }
+            else if (why && isV5Overflow(why.code)) last = failure(site, 400, why.code, why.message)
             else if (why && last.status !== 401 && last.status !== 429) last = failure(site, why.status, why.code, why.message, await askedOf(a, base, entry, [...new Set(tried)], why.host))
             else if (why && last.status === 429 && site.usage.kind === "credits" && OUT.includes(why.code) && drainedAt.has(who) && sameBeijingDay(drainedAt.get(who), Date.now())) {
               // out of credits, as today's reading of its packs said: back
@@ -7168,4 +7325,4 @@ export const TraeGlobalAuthPlugin = makePlugin(SITES["trae-global"])
 // refused token after them (plugins#1909).
 const SETTLE_MS = [250, 500, 750]
 
-export const _internal = { settleMs: SETTLE_MS, chatModel, cutFinish, ending, TRAE_CUT, continued, addUsage, GO_ON, THINK_ON, reasoned, CUT_ROUNDS, THOUGHT_ROUNDS, tune, ownClient, clientStoragePaths, clientDevice, clientProfiles, deviceNote, clientDecode, thisMachine, traeHost, accountOf, HOSTS: SITES["trae-cn"].hosts, MODELS: SITES["trae-cn"].models, TextTools, NativeCalls, looseJSON, glmCall, nameCall, toolNamed, unwrapped, traeMessages, chatBody, nativeTools, moonshotSchema, credits, nextCheckIn, drainedOf, dollarUsageOf, seatPoolOf, seatSpentOf, paygoSpentOf, seatTokenPoolOf, tokenBilled, tokenSeatOf, entResetOf, isEnterprise, yuan, whenOf, newDevice, ugDevice, chatDevice, proofOf, SITES, SESSION, conversationID, LEVELS, levelsOf, variantsOf, effortOf, offered, traeRateOf, directOf, directBody, directParts, directRefused, turnBilling, BILLING_WAIT, twinId, identityOf, identitiesOf, askTrae, askTries, askWait, gatewayFailed, pause, readWithin, until, streamHead, streamIdle, Quiet, tokensOf, importEntriesIn, importTraeAccounts, IMPORT_FROM, jwtClaims, starHint, page, sse, promptBytesOf, reasoningDeduper }
+export const _internal = { settleMs: SETTLE_MS, chatModel, cutFinish, ending, TRAE_CUT, continued, addUsage, GO_ON, THINK_ON, reasoned, CUT_ROUNDS, THOUGHT_ROUNDS, tune, ownClient, clientStoragePaths, clientDevice, clientProfiles, deviceNote, clientDecode, thisMachine, traeHost, accountOf, HOSTS: SITES["trae-cn"].hosts, MODELS: SITES["trae-cn"].models, TextTools, NativeCalls, looseJSON, glmCall, nameCall, toolNamed, unwrapped, traeMessages, chatBody, nativeTools, moonshotSchema, credits, nextCheckIn, drainedOf, dollarUsageOf, seatPoolOf, seatSpentOf, paygoSpentOf, seatTokenPoolOf, tokenBilled, tokenSeatOf, entResetOf, isEnterprise, yuan, whenOf, newDevice, ugDevice, chatDevice, proofOf, SITES, SESSION, conversationID, LEVELS, levelsOf, variantsOf, effortOf, offered, traeRateOf, directOf, directBody, directParts, directRefused, turnBilling, BILLING_WAIT, twinId, identityOf, identitiesOf, askTrae, askTries, askWait, gatewayFailed, pause, readWithin, until, streamHead, streamIdle, Quiet, tokensOf, importEntriesIn, importTraeAccounts, IMPORT_FROM, jwtClaims, starHint, page, sse, promptBytesOf, reasoningDeduper, failure, openai }

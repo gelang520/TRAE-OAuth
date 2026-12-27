@@ -1,7 +1,7 @@
 {
   "name": "trae-oauth",
-  "version": "0.2.102",
-  "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — self-maintained fork of @magpie-community/opencode-trae-auth with fixes for 4011 access_rejected, the available_tool_list gate, agent-v3 tool calls and long-context prompts.",
+  "version": "0.3.0",
+  "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — encrypted V5 channel with mode_type=2 large context (up to ~650k tokens / 3.8 MB via environment_context offload), overflow failover, billing settlement, and agent-v3 fallback.",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -10,9 +10,12 @@
   "files": [
     "index.mjs",
     "agentv3.mjs",
+    "v5bridge.mjs",
+    "v5template.json",
     "opencode.mjs",
     "opencode2.mjs",
     "README.md",
+    "UPSTREAM-README.md",
     "CHANGELOG-own.md",
     "THIRD_PARTY_NOTICES.md",
     "LICENSE"
@@ -40,8 +43,8 @@
   "magpie": {
     "name": "TRAE-OAuth",
     "summary": {
-      "zh": "Trae CN / Trae Global 的 Magpie 供应商（自维护版，含 4011、长上下文与工具调用修复）。",
-      "en": "Trae CN / Trae Global provider for Magpie (maintained fork with 4011, long-context and tool fixes)."
+      "zh": "Trae CN / Trae Global 的 Magpie 供应商（加密 V5 大上下文、路由溢出与计费增强版）。",
+      "en": "Trae CN / Trae Global provider for Magpie (encrypted V5 with large context, overflow failover, and billing settlement)."
     }
   }
 }
