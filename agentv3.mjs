@@ -57,6 +57,9 @@
 
 import { crc32 } from "node:zlib"
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
+import { appendFileSync, mkdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
 export const V3_PATH = "/api/agent/v3/create_agent_task"
 // the client this task is asked as: Trae CN 3.4.44, the version the official
@@ -648,6 +651,34 @@ function freshAgent(args, offered) {
   return fits(out, shape) ? { name: tools[0].name, args: out } : null
 }
 
+// taskToAgent is Trae's Task call as the declared tool that starts a fresh
+// agent when that tool names its prompt differently: Codex's spawn_agent
+// (multi_agent_v1__spawn_agent) takes {message, items, fork_context, ...},
+// never a prompt property, so freshAgent leaves it out. The words go to the
+// tool's own text field (prompt, message, input or query, the first it has),
+// and what the tool doesn't take is left out, as freshAgent does.
+function taskToAgent(args, offered) {
+  const tools = offered.filter((fn) => STARTS_AGENT.test(fn.name))
+  if (tools.length !== 1) return null
+  const tools0 = tools[0]
+  const shape = shapeOf(tools0)
+  const { description, query, prompt, subagent_type: kind, response_language: language, ...rest } = args && typeof args === "object" ? args : {}
+  const work = [...new Set([query, prompt].filter((v) => v != null && v !== ""))]
+  if (work.length !== 1 || typeof work[0] !== "string" || !work[0].trim()) return null
+  const out = Object.fromEntries(Object.entries(rest).filter(([, v]) => v != null && v !== ""))
+  const field = ["prompt", "message", "input", "query"].find((k) => Object.hasOwn(shape.props, k))
+  if (!field) return null
+  out[field] = work[0]
+  if (typeof description === "string" && description && Object.hasOwn(shape.props, "description") && out.description == null) out.description = description
+  if (language && shape.props.response_language) out.response_language = language
+  const typeField = AGENT_TYPE.find((k) => Object.hasOwn(shape.props, k))
+  if (kind && typeField && !(typeField in out)) {
+    const allowed = shape.props[typeField]?.enum
+    if (Array.isArray(allowed) ? allowed.includes(kind) : typeField === "subagent_type" && !TRAE_AGENTS.has(plain(kind))) out[typeField] = kind
+  }
+  return fits(out, shape) ? { name: tools0.name, args: out } : null
+}
+
 // declaredCall is a call to a name the request didn't declare, as the
 // declared tool it plainly is: the one whose name differs in case or
 // punctuation alone and which takes the very same arguments (Read for
@@ -658,7 +689,8 @@ export function declaredCall(call, declared, offered) {
   const name = plain(call.name)
   const same = offered.filter((fn) => plain(fn.name) === name)
   if (same.length === 1 && fits(call.args, shapeOf(same[0]))) return { name: same[0].name, args: call.args }
-  return (name === "task" && freshAgent(call.args, offered)) || call
+  if (name === "task") return freshAgent(call.args, offered) || taskToAgent(call.args, offered) || call
+  return call
 }
 
 const FINISH = { end_turn: "stop", tool_use: "tool_calls", max_tokens: "length", stop: "stop", tool_calls: "tool_calls", length: "length", content_filter: "content_filter" }
@@ -803,11 +835,39 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
   const listedDeclared = new Set(offeredNames)
   const slotSet = new Set(slotNamesOf(offeredNames.map((name) => toolLabel(name, listedDeclared))).slots)
   const isSlot = (name) => slotSet.has(String(name ?? ""))
+  // diag: what this turn carried, written only when a turn answers with
+  // text alone and something was dropped (or tokens went missing), so a
+  // premature end can be traced to the call the client never saw
+  const diag = { tc: [], hist: [], sub: 0, drop: [] }
+  const raw = (async function* () {
+    for await (const ev of events) {
+      try {
+        const d = ev.data && typeof ev.data === "object" ? ev.data : null
+        if (ev.event === "tool_call" && d) {
+          diag.tc.push({
+            name: String(d.tool_name ?? d.name ?? ""),
+            id: String(d.toolcall_id ?? d.tool_call_id ?? d.toolCallId ?? ""),
+            local: d.require_local_execution,
+            parent: !!d.parent_agent_run_id,
+            args: String(d.arguments ?? d.args ?? "").length,
+          })
+          if (diag.tc.length > 60) diag.tc.shift()
+        } else if (ev.event === "history" && d) {
+          const st = historyStep(d)
+          if (st) diag.hist.push(st)
+          if (diag.hist.length > 40) diag.hist.shift()
+        } else if (d && d.parent_agent_run_id) diag.sub++
+      } catch {}
+      yield ev
+    }
+  })()
   const calls = new Map()
+  const cloudTasks = new Map()
   const counts = []
   let finish = ""
   let done = false
   let text = false
+  let textChars = 0
   let completed = null
   const reader = offered.length ? new TextTools(writable(offered)) : null
   const written = []
@@ -816,11 +876,12 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
     if (r.reasoning) yield { reasoning: r.reasoning }
     if (r.text) {
       text = true
+      textChars += r.text.length
       yield { text: r.text }
     }
     if (r.error) yield { error: r.error, code: null }
   }
-  for await (const { event, data } of visible(events, offered.length > 0)) {
+  for await (const { event, data } of visible(raw, offered.length > 0)) {
     const d = data && typeof data === "object" ? data : {}
     if (event === "error" || (!event && (d.code != null || d.error != null) && !d.thought && !d.content)) {
       const e = d.error && typeof d.error === "object" ? d.error : {}
@@ -839,15 +900,24 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
       continue
     }
     if (event === "tool_call") {
-      // a call Trae's cloud runs itself (its own search, todo, sub-agent
-      // steps) is not one the client's tools can answer
-      if (d.require_local_execution === false) continue
       const id = String(d.toolcall_id ?? d.tool_call_id ?? d.toolCallId ?? "").trim()
       const name = String(d.tool_name ?? d.name ?? "").trim()
+      // a call Trae's cloud runs itself (its own search, todo, sub-agent
+      // steps) is not one the client's tools can answer. Trae's own Task
+      // (sub-agent) is kept apart: when Trae doesn't run it (seen
+      // 2026-12-27: the call returns with no sub-agent events and the turn
+      // ends at once), it is handed to the client's own sub-agent tool
+      // below rather than dropped with the turn's answer lost
+      const cloud = d.require_local_execution === false
+      if (cloud && name !== "Task") {
+        diag.drop.push({ why: "cloud", name, local: false, parent: !!d.parent_agent_run_id, args: String(d.arguments ?? d.args ?? "").length })
+        continue
+      }
       if (!id && !name) continue
       const key = id || "name:" + name
-      const c = calls.get(key) ?? { id: id || callId(), name, pieces: [] }
-      calls.set(key, c)
+      const map = cloud ? cloudTasks : calls
+      const c = map.get(key) ?? { id: id || callId(), name, pieces: [] }
+      map.set(key, c)
       if (name) c.name = name
       const args = d.arguments ?? d.args
       if (args != null && args !== "") c.pieces.push(args)
@@ -880,9 +950,13 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
   const out = []
   const bare = []
   const push = (id, name, args, to = out) => {
-    if (isSlot(name)) return
+    if (isSlot(name)) {
+      diag.drop.push({ why: "slot", name: String(name ?? "") })
+      return
+    }
     const u = declaredCall(unwrapCall(name, args, declared), declared, offered)
     if (u.name && !isSlot(u.name)) to.push({ id, name: u.name, arguments: JSON.stringify(u.args) })
+    else if (!u.name) diag.drop.push({ why: "unwrapped", name: String(name ?? ""), args: JSON.stringify(args).length })
   }
   for (const c of calls.values()) {
     const args = mergeArgs(c.pieces)
@@ -891,6 +965,10 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
     // client_<name>, and run_mcp's wrapper is unwrapped
     if (!TRAE_OWN.has(c.name)) push(c.id, c.name, args)
     else if (clientsOwn(c.name, args, offered)) push(c.id, c.name, args, bare)
+    else {
+      const a = JSON.stringify(args)
+      diag.drop.push({ why: "trae_own", name: c.name, args: a.length, head: a.slice(0, 400) })
+    }
   }
   for (const c of written) {
     let args = null
@@ -900,20 +978,66 @@ export async function* v3Parts(events, tools, { tokensOf, callId, TextTools, off
     // arguments that aren't JSON go on as the model wrote them, as the chat's do
     if (args && typeof args === "object" && !Array.isArray(args)) push(callId(), c.name, args)
     else if (!isSlot(c.name)) out.push({ id: callId(), name: c.name, arguments: c.arguments })
+    else diag.drop.push({ why: "slot-written", name: String(c.name ?? "") })
+  }
+  // Trae's own Task call that Trae didn't run: the call comes as a cloud
+  // call and the turn ends right after it, so the model's tool call would
+  // be lost with only its preamble text reaching the client. Hand it on as
+  // the client's own sub-agent tool (declaredCall maps Task onto the one
+  // that starts a fresh agent, or passes Task on as the model made it) when
+  // nothing else was called and no sub-agent step ran
+  if (!out.length && cloudTasks.size) {
+    const ran = diag.sub > 0 || diag.tc.some((t) => t.parent)
+    if (!ran) {
+      for (const c of cloudTasks.values()) push(c.id, c.name, mergeArgs(c.pieces))
+      if (out.length) diag.drop.push({ why: "cloud-task-forwarded", n: out.length })
+    } else diag.drop.push({ why: "cloud-task-ran", n: cloudTasks.size })
   }
   // the client's own tool called by the bare name, in a turn that calls
   // nothing else: without it the turn would end there, the call lost. In one
   // that went on to a call of the client's, the model has moved past it.
-  if (!out.length) out.push(...bare)
+  if (!out.length) {
+    out.push(...bare)
+    if (bare.length) diag.drop.push({ why: "bare-used", n: bare.length })
+  }
   if (!out.length && !text) {
+    diag.drop.push({ why: "none-said" })
     yield {
       error: completed === false ? "Trae's agent task ended its turn unfinished, with nothing said" : "Trae's agent task answered nothing",
       code: completed === false ? "turn_unfinished" : "answered_nothing",
     }
     return
   }
-  for (const c of out) yield { call: c }
   const usage = turnUsage(counts)
+  try {
+    const nonReason = usage ? (Number(usage.completion_tokens) || 0) - (Number(usage.completion_tokens_details?.reasoning_tokens) || 0) : 0
+    const gap = text && nonReason > textChars + 100
+    if (!out.length && (diag.drop.length || diag.sub || gap)) {
+      const root = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+      const dir = join(root, "trae-oauth")
+      mkdirSync(dir, { recursive: true })
+      appendFileSync(
+        join(dir, "diag.jsonl"),
+        JSON.stringify({
+          t: new Date().toISOString(),
+          model: null,
+          out: 0,
+          textChars,
+          nonReason,
+          gap,
+          finish,
+          completed,
+          textOnly: text,
+          offered: offeredNames.slice(0, 40),
+          drop: diag.drop.slice(0, 20),
+          tc: diag.tc.slice(-20),
+          hist: diag.hist.slice(-12),
+          sub: diag.sub,
+        }) + "\n",
+      )
+    }
+  } catch {}
+  for (const c of out) yield { call: c }
   if (usage) yield { usage }
   yield { finish: out.length && finish !== "length" ? "tool_calls" : finish || "stop" }
 }

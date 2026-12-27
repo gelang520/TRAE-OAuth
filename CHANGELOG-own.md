@@ -1,7 +1,7 @@
 # trae-oauth — 自建维护版
 
 基于 `@magpie-community/opencode-trae-auth@0.2.97`（MIT，作者已表示不再继续更新）。
-本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.100`。
+本目录是本地自建版本，包名 `trae-oauth`，版本 `0.2.101`。
 相对上游的完整改动见 `patches.diff`。
 
 ## 加载
@@ -48,6 +48,19 @@ Magpie 以本地路径加载本目录（spec 为目录绝对路径），provider
 - 重试 reasoning 改为按已发送内容做最长公共前缀去重（`reasoningDeduper`）：重复部分不回放，新增尾部照常输出。
 - `promptBytesOf` 接收 `sees`，预检移到 `sees` 计算之后；`flatten` 为 null 时用去掉图片 part 的副本估算，不把不可上传图片的 base64 算作 prompt 字节。
 - `askV3` 在重试循环外固定 `conversation_id`（`session || randomUUID()`），重试复用同一会话。
+
+### 4. 修复模型调用 Trae 自带 Task 导致的“提前结束”（0.2.101）
+- 现象：Codex 会话里模型刚说完“交给独立 Agent 审核…”就结束回合，没有任何工具调用（2026-12-27 10:58、11:08 两次复现）。
+- 原因：模型调用了 Trae 自带的 `Task`（子智能体）工具，事件为 `require_local_execution=false` 的云端调用；
+  Trae 没有实际执行它，回合随即以 `task_completion=false` 结束。`v3Parts` 之前把所有云端调用直接丢弃，
+  客户端只收到前言文字并以为回合正常结束。
+- 修复：云端 `Task` 调用单独收集；若回合没有别的调用、且没有子智能体事件（`parent_agent_run_id`），
+  把它交给客户端自己的子智能体工具——`declaredCall` 新增 `taskToAgent`，把 Trae Task 的
+  `{description, query, subagent_type, response_language}` 适配到客户端声明的 spawn/subagent 类工具
+  （如 Codex 的 `multi_agent_v1__spawn_agent`，其文本字段是 `message` 而非 `prompt`）；映射不了时原样
+  把 `Task` 调用交给客户端，由客户端报错让模型改正。
+- 保留本地诊断：`v3Parts` 对“只有文字但没有调用、且有调用被丢弃或输出 token 明显多于可见文字”的回合，
+  追加一行到 `~/.config/trae-oauth/diag.jsonl`，便于再次排查。
 
 ## 审计后暂未处理的已知项（后续可选）
 
