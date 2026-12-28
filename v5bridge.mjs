@@ -1358,6 +1358,157 @@ export function parseV5History(historyObj) {
   return out
 }
 
+const FLATTEN_LEAK_MARKER = "[Assistant called tool "
+const FLATTEN_LEAK_MAX_CHARS = 256_000
+const FLATTEN_LEAK_HEAD_RE = /^\[Assistant called tool ([A-Za-z0-9_.:-]+)(?:\]\s*\([^)\n]*\)\s*|\s*(?:\([^)\n]*\)\s*)?(?:with arguments:\s*)?)\{/i
+const DSML_CORRUPT_RE = /^([A-Za-z0-9_.:-]+)["']?\s*>\s*<[｜|]+DSML[｜|]+/i
+const DSML_ANY_RE = /<[｜|]+DSML[｜|]+/i
+
+function scanJsonObjectEnd(str, openIdx) {
+  if (openIdx < 0 || str[openIdx] !== "{") return -1
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === "{") depth++
+    else if (ch === "}") {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+// Streaming hold-back filter that intercepts unquoted `[Assistant called tool `
+// text leaks (when a model imitates flattened cold-start history instead of
+// calling DeferExecuteTool) with zero buffering on normal prose and full
+// preservation inside markdown code fences or inline backticks.
+export function createFlattenLeakGuard(active = true) {
+  let pending = ""
+  let inFence = false
+  let inInline = false
+  let backtickRun = 0
+  let suppressed = false
+  let leaked = ""
+
+  const trackCode = (ch) => {
+    if (ch === "`") {
+      backtickRun++
+      return
+    }
+    if (backtickRun > 0) {
+      if (backtickRun >= 3) {
+        inFence = !inFence
+        if (inFence) inInline = false
+      } else if (!inFence) {
+        inInline = !inInline
+      }
+      backtickRun = 0
+    }
+    if (ch === "\n" && !inFence) inInline = false
+  }
+  const flushBackticks = () => {
+    if (backtickRun > 0) {
+      if (backtickRun >= 3) {
+        inFence = !inFence
+        if (inFence) inInline = false
+      } else if (!inFence) {
+        inInline = !inInline
+      }
+      backtickRun = 0
+    }
+  }
+
+  return {
+    get suppressed() { return suppressed },
+    get leaked() { return leaked },
+    push(chunk) {
+      if (!chunk) return ""
+      if (!active) return chunk
+      if (suppressed) {
+        if (leaked.length < FLATTEN_LEAK_MAX_CHARS) {
+          leaked += chunk.slice(0, FLATTEN_LEAK_MAX_CHARS - leaked.length)
+        }
+        return ""
+      }
+      pending += chunk
+      let out = ""
+      let i = 0
+      while (i < pending.length) {
+        const idx = pending.indexOf("[", i)
+        if (idx < 0) {
+          for (let j = i; j < pending.length; j++) trackCode(pending[j])
+          out += pending.slice(i)
+          pending = ""
+          return out
+        }
+        for (let j = i; j < idx; j++) trackCode(pending[j])
+        flushBackticks()
+        out += pending.slice(i, idx)
+        if (inFence || inInline) {
+          out += "["
+          i = idx + 1
+          continue
+        }
+        const rest = pending.slice(idx)
+        if (rest.startsWith(FLATTEN_LEAK_MARKER)) {
+          suppressed = true
+          leaked = rest.slice(0, FLATTEN_LEAK_MAX_CHARS)
+          pending = ""
+          return out
+        }
+        if (FLATTEN_LEAK_MARKER.startsWith(rest)) {
+          pending = rest
+          return out
+        }
+        out += "["
+        i = idx + 1
+      }
+      pending = ""
+      return out
+    },
+    flush() {
+      if (!active || suppressed || !pending) {
+        pending = ""
+        return ""
+      }
+      const out = pending
+      pending = ""
+      return out
+    },
+  }
+}
+
+export function parseLeakedFlattenCall(leaked, tools, declared, offered) {
+  if (!leaked) return null
+  const m = FLATTEN_LEAK_HEAD_RE.exec(leaked)
+  if (!m) return null
+  const rawName = m[1]
+  const openBrace = m[0].length - 1
+  const fakeResultBefore = leaked.indexOf("Tool result (")
+  if (fakeResultBefore >= 0 && fakeResultBefore < openBrace) return null
+  const closeBrace = scanJsonObjectEnd(leaked, openBrace)
+  if (closeBrace < 0) return null
+  let parsedArgs
+  try {
+    parsedArgs = JSON.parse(leaked.slice(openBrace, closeBrace + 1))
+  } catch {
+    return null
+  }
+  if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) return null
+  const resolved = unwrapV5Call(rawName, parsedArgs, tools, declared, offered)
+  if (!resolved.call) return null
+  return { name: resolved.call.name, args: resolved.call.args, rawName }
+}
+
 function unwrapV5Call(rawName, rawArgs, tools, declared, offered) {
   let name = String(rawName ?? "").trim()
   let args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}
@@ -1378,6 +1529,33 @@ function unwrapV5Call(rawName, rawArgs, tools, declared, offered) {
   if (direct) return { call: { name: direct.name, args } }
   const mapped = declaredCall({ name, args }, declared, offered)
   if (mapped.name && declared.has(mapped.name)) return { call: { name: mapped.name, args: mapped.args } }
+  // Repair DSML-corrupted DeferExecuteTool toolName (e.g. `Bash">\n<｜｜DSML｜｜ parameter name="params" ...>{...}`)
+  // when the leading name resolves cleanly and embedded JSON parses; otherwise
+  // classify as dropped so tool-call recovery retries instead of hard-failing.
+  const dsmlMatch = DSML_CORRUPT_RE.exec(name)
+  if (dsmlMatch) {
+    const cand = dsmlMatch[1]
+    const resolvedCand = resolveDeclared(tools, cand, { loose: false })
+      ?? (/^client(?:__|[_:])/.test(cand) ? resolveDeclared(tools, cand.replace(/^client(?:__|[_:])/, ""), { loose: false }) : null)
+    if (resolvedCand) {
+      let repairedArgs = Object.keys(args).length ? args : null
+      if (!repairedArgs) {
+        const paramTag = name.slice(dsmlMatch[0].length)
+        const gt = paramTag.indexOf(">")
+        const openBrace = gt >= 0 ? paramTag.indexOf("{", gt + 1) : -1
+        const closeBrace = openBrace >= 0 ? scanJsonObjectEnd(paramTag, openBrace) : -1
+        if (closeBrace > openBrace) {
+          try {
+            const parsed = JSON.parse(paramTag.slice(openBrace, closeBrace + 1))
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) repairedArgs = parsed
+          } catch {}
+        }
+      }
+      if (repairedArgs) return { call: { name: resolvedCand.name, args: repairedArgs }, repaired: true }
+    }
+    return { dropped: "dsml-corrupt-toolname" }
+  }
+  if (DSML_ANY_RE.test(name)) return { dropped: "dsml-corrupt-toolname" }
   return { undeclared: name, taskUnavailable: TRAE_SUBAGENT_NAMES.has(plainName(name)) }
 }
 
@@ -1415,11 +1593,13 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
   const TOOL_RECOVER_ROUNDS = 2
   const THINK_ON = "Your previous reply ended after reasoning only, before you wrote any answer or made any tool call. Do not start your reasoning over: keep it short and write the answer or make the tool call directly now."
   const TOOL_RECOVER = "Your previous tool call was rejected by the tool router or could not be parsed as an executable tool call. Do not repeat text you already wrote. Call ToolSearch or DeferExecuteTool with an exact declared tool name and valid JSON parameters now, or answer directly if no tool is needed."
+  const FLATTEN_LEAK_RECOVER = "Your previous reply wrote a plain-text '[Assistant called tool ...]' block instead of executing a real tool call. Do not repeat text you already wrote and never write '[Assistant called tool ...]' or 'Tool result (...)' as plain text. Call ToolSearch or DeferExecuteTool with an exact declared tool name and valid JSON parameters now, or answer the user directly."
   const FINISH_NORM = { max_tokens: "length", sensitive: "content_filter", end_turn: "stop", tool_use: "tool_calls" }
   let saidText = false
   let totalTextChars = 0
   let thinkRounds = 0
   let toolRecoverRounds = 0
+  let hadFlattenLeak = false
   const reasoning = v5ReasoningDeduper()
 
   // Unified continuation POST (shared by ToolSearch, continueTurn, and
@@ -1500,6 +1680,7 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
     const histRejectedIds = new Set()
     let stalled = false
     let lastProgress = Date.now()
+    const leakGuard = createFlattenLeakGuard(tools.size > 0)
     const getDeadline = stallMs > 0 ? () => lastProgress + stallMs : null
     try {
       for await (const { event, data } of readSSE(resp.body, { idleMs: stallMs, getDeadline, signal })) {
@@ -1554,9 +1735,12 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
           if (typeof d.delta === "string" && d.delta) {
             const flushed = reasoning.flush()
             if (flushed) yield { event: "output", data: { reasoning_content: flushed } }
-            if (d.delta.trim()) saidText = true
-            totalTextChars += d.delta.length
-            yield { event: "output", data: { response: d.delta } }
+            const cleanDelta = leakGuard.push(d.delta)
+            if (cleanDelta) {
+              if (cleanDelta.trim()) saidText = true
+              totalTextChars += cleanDelta.length
+              yield { event: "output", data: { response: cleanDelta } }
+            }
           }
           continue
         }
@@ -1603,6 +1787,14 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
     }
     const tailReasoning = reasoning.flush()
     if (tailReasoning) yield { event: "output", data: { reasoning_content: tailReasoning } }
+    const tailText = leakGuard.flush()
+    if (tailText) {
+      if (tailText.trim()) saidText = true
+      totalTextChars += tailText.length
+      yield { event: "output", data: { response: tailText } }
+    }
+    const roundLeakedText = leakGuard.suppressed ? leakGuard.leaked : ""
+    if (roundLeakedText) hadFlattenLeak = true
 
     if (stalled) {
       markInvalidate()
@@ -1651,7 +1843,7 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
       }
       const res = unwrapV5Call(c.name, args, tools, declared, offered)
       if (res.call) {
-        real.push({ id: c.id, name: res.call.name, args: res.call.args, serverDefer: c.name === "DeferExecuteTool" && !!c.id, rawName: c.name })
+        real.push({ id: c.id, name: res.call.name, args: res.call.args, serverDefer: c.name === "DeferExecuteTool" && !!c.id && !res.repaired, rawName: c.name })
       } else if (res.dropped) {
         dropped.push({ why: res.dropped, id: c.id, name: c.name })
       } else if (res.undeclared) {
@@ -1752,22 +1944,42 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
       return
     }
 
+    // Recover from a flattened-history imitation leak (`[Assistant called tool ...]`
+    // emitted in plain text with zero real tool calls): if the leaked block starts
+    // with a complete, valid declared JSON call, extract it directly (0 extra RTT);
+    // otherwise route into same-context tool-call recovery so truncated/garbled
+    // pseudo-tool dumps never end as a fake `stop`.
+    let flattenLeakUnparsed = false
+    if (roundLeakedText && !real.length && !searches.length) {
+      const recovered = parseLeakedFlattenCall(roundLeakedText, tools, declared, offered)
+      if (recovered) {
+        say(`round ${round + 1}: recovered leaked flattened tool call ${recovered.name}`)
+        writeV5Diag({ model: v5.cfg ?? null, kind: "flatten-leak-recovered", tool: recovered.name })
+        real.push({ id: "call_" + randomBytes(8).toString("hex"), name: recovered.name, args: recovered.args, serverDefer: false, rawName: recovered.rawName })
+      } else {
+        flattenLeakUnparsed = true
+      }
+    }
+
     // Rejected or unparseable tool call with zero recovered calls (e.g., model
     // called an undeclared tool directly and Trae V5 appended a synthetic tool
     // error to history, or DeferExecuteTool arguments broke, or stream ended
-    // with finish_reason="tool_calls" and no calls): ask the same server-side
+    // with finish_reason="tool_calls" and no calls, or plain text leaked a
+    // truncated `[Assistant called tool ...]` block): ask the same server-side
     // context to retry using ToolSearch/DeferExecuteTool rather than silently
     // turning finish_reason="tool_calls" into "stop".
-    const lostToolCall = !real.length && (finish === "tool_calls" || histRejectedIds.size > 0 || histUndeclared.length > 0 || dropped.length > 0)
+    const lostToolCall = !real.length && (finish === "tool_calls" || histRejectedIds.size > 0 || histUndeclared.length > 0 || dropped.length > 0 || flattenLeakUnparsed)
     if (lostToolCall && finish !== "content_filter" && finish !== "length") {
       if (ctxState.ctx && toolRecoverRounds < TOOL_RECOVER_ROUNDS) {
         toolRecoverRounds++
         reasoning.retry()
         const note = !tools.size
           ? "No tools are available in this session. Do not call any tool and do not repeat text you already wrote; answer the user directly."
-          : histTaskUnavailable
-            ? "No sub-agent or Task tool is available in this session. Do not repeat text you already wrote. Use ToolSearch or DeferExecuteTool with an exact declared tool name, or answer directly."
-            : TOOL_RECOVER
+          : flattenLeakUnparsed
+            ? FLATTEN_LEAK_RECOVER
+            : histTaskUnavailable
+              ? "No sub-agent or Task tool is available in this session. Do not repeat text you already wrote. Use ToolSearch or DeferExecuteTool with an exact declared tool name, or answer directly."
+              : TOOL_RECOVER
         const payload = {
           context_id: ctxState.ctx,
           history_id_list: [...ctxState.hist],
@@ -1869,6 +2081,7 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
           return !!hc.id && pendingCalls.has(hc.id)
         })
         const cleanDefer = !usedHistoryRecovery &&
+          !hadFlattenLeak &&
           searches.length === 0 &&
           undeclared.length === 0 &&
           dropped.length === 0 &&
@@ -1925,6 +2138,7 @@ export async function* v5Events(body, { dev, site, v5, req, tools: reqTools = []
     if (stateOut) {
       const noUnansweredCalls = !lastHistAsstCalls.length || lastHistAsstCalls.every((hc) => !hc.id || histToolResults.has(hc.id))
       const cleanStop = finalFinish === "stop" &&
+        !hadFlattenLeak &&
         (saidText || totalTextChars > 0) &&
         searches.length === 0 &&
         undeclared.length === 0 &&

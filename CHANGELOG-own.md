@@ -1,6 +1,6 @@
-# trae-oauth 架构与维护说明（0.4.0）
+# trae-oauth 架构与维护说明（0.4.1）
 
-包名 `trae-oauth`，版本 `0.4.0`，MIT 协议。
+包名 `trae-oauth`，版本 `0.4.1`，MIT 协议。
 
 ## 加载方式
 
@@ -19,14 +19,14 @@ Magpie 以本地目录路径或 GitHub 仓库加载本插件，provider id 为 `
   - 提示词 ≤ `1,450,000` UTF-8 字节直接走 `user_message.messages[0].text_content`；超过 `1,450,000` 字节时经 `splitV5Prompt` 自动将历史前缀分流到 `variables.environment_context`、当前最新轮（含本轮图片）留在 `user_message`，总上限 `3,800,000` 字节（实测覆盖中英文 ~650K+ tokens）。
   - 默认 `TRAE_V5_OVERFLOW=error`：超 `3,800,000` 字节或服务端返回 `4026`/`4044` 时返 `400 context_length_exceeded`；设为 `clip` 时按 UTF-8 字节与可选 token 预算裁剪。
   - 统一 `postContinuation` 管理 `ToolSearch`、被路由拦截/损坏工具调用的同上下文续传恢复（最多 2 轮）与只思考无正文续问（最多 3 轮），具备 `STALL_MS` 响应头与流空闲超时、abort 透传与 `200 application/json` 错误识别。
-  - `parseV5History` 解析当轮新增 `event: history`，当模型直接调用客户端已声明工具被 Trae V5 路由静默拦截（无 `tool_call_delta`、仅 `history` 写入拒绝记录）时零往返直接恢复原工具调用，并在 `DeferExecuteTool` 增量分片损坏时回退读取服务端组装参数；杜绝将 `finish_reason: "tool_calls"` 静默降级为 `"stop"`，异常空转与文本-输出 token 缺口均记录至 `~/.config/trae-oauth/diag.jsonl`。
+  - `parseV5History` 解析当轮新增 `event: history`，当模型直接调用客户端已声明工具被 Trae V5 路由静默拦截（无 `tool_call_delta`、仅 `history` 写入拒绝记录）时零往返直接恢复原工具调用，并在 `DeferExecuteTool` 增量分片损坏时回退读取服务端组装参数；`createFlattenLeakGuard` / `parseLeakedFlattenCall` 流式拦截正文未加引号的 `[Assistant called tool ...]` 伪调用泄露（保留 Markdown 代码块与行内反引号内容），完整 JSON 直接零往返恢复、截断泄露转入同上下文纠偏；`unwrapV5Call` 修复残缺 DSML `toolName`（无法解析时自动走纠偏续跑）；杜绝将 `finish_reason: "tool_calls"` 静默降级为 `"stop"`，异常空转与文本-输出 token 缺口均记录至 `~/.config/trae-oauth/diag.jsonl`。
   - 内置 4 MB UTF-8 字节 SSE 保护、非阻塞流取消、嵌套参数深合并（保留短重复增量）、带 16 字符确认缓冲的 `v5ReasoningDeduper`、`Task` 子代理映射与 `trae_task_unavailable` 拦截、以及同轮图片 SHA-256 去重上传。
   - `v5ImageReadTools` / `v5VisionHint` 在 `sees === true` 且客户端声明内置本地读图工具（如支持图片的 `Read`/`read_file` 或 `view_image`，自动排除 `mcp__*` 外部工具与纯文本读取工具）时，于系统前缀附带一行固定能力提示，弥补 V5 延迟加载隐藏工具说明的问题，保持跨轮 KV-Cache 前缀稳定（可通过 `TRAE_V5_VISION_HINT=0` 关闭）。
 - `index.mjs`：插件入口、OAuth 认证与刷新、模型目录管理（含 `TRAE_CN_INTERNAL` 隐藏非对话条目过滤）、企业席位与 Trae Global 隔离路由。
   - 仅消费级 Trae CN 预设模型启用 V5；企业席位与企业内置模型保持原有控制台/直连路径（直连仅允许 `https:` 或本机回环）。
   - 维护按 `(cfg, fn)` 分桶、1 小时 TTL、上限 256 项的 `v5Mode0` 降级缓存与 `v5FnMiss` 跳过缓存。
   - 服务端 `4026`/`4044` 经 `v5Status` 与 `failure()`/`openai()` 统一映射为 HTTP `400` + `code: "context_length_exceeded"`（优先级高于 `429` 限流判定）。
-  - V5 回合按 `turn.user_message_id` 调用 `turnBilling`（同键异步串行 + `keepBaseline` + `continuation` 差分防护）回填真实 `credits` 与 `prompt_tokens_details.cached_tokens`，避免同回合多跳 `tool_results` 重复计费。
+  - V5 回合按 `turn.user_message_id` 调用 `turnBilling`（同键异步串行 + `keepBaseline` + `continuation` 差分防护）回填真实 `credits` 与 `prompt_tokens_details.cached_tokens`，避免同回合多跳 `tool_results` 重复计费；`withBilling` 仅在 `cacheRead > 0` 时写入 `cached_tokens` 并清除 `magpie_cache_unknown`，当 Trae 账单返回 `cache_read_token: 0` 时保留 `magpie_cache_unknown: true`，避免误报 0% 缓存命中。
   - 开流前遇有状态会话失效（`5100013` / `4001` / `4026` / `4044` / `5900000` 等，排除鉴权/限流/超时/`trae_task_unavailable`/`v5_tool_call_lost`）优先作废会话并透明降级 `fresh` 重试，防止污染 `v5Mode0` 与 `v5FnMiss` 缓存。
   - OAuth 成功页在 `$XDG_CONFIG_HOME` / `~/.config/trae-oauth/.star-hinted` 写入一次性标记（`wx` 原子创建）。
 - `agentv3.mjs`：保留加固版 agent-v3 任务通道（支持 `TRAE_TRANSPORT=v3` 强制切换或 V5 返回 404 时应急回退），支持 3.8 MB 提示词上限与 `Task` 子代理映射。

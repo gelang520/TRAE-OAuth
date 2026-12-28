@@ -4,11 +4,13 @@ import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  createFlattenLeakGuard,
   extractReasoning,
   finalizeV5Session,
   isV5Overflow,
   mergeV5Args,
   mergeV5Value,
+  parseLeakedFlattenCall,
   parseV5HistArgs,
   parseV5History,
   planV5Stateful,
@@ -1588,5 +1590,151 @@ describe("stateful V5 multi-hop, followup, rollback, recovery, and billing", () 
     expect(r1).toEqual({ credits: 0.25, cacheRead: 100 })
     expect(r2).toBeNull()
     expect(r3).toEqual({ credits: 0.15, cacheRead: 200 }) // exact 0.15, zero IEEE-754 drift!
+  })
+
+  test("0.4.1 fixes: withBilling preserves magpie_cache_unknown when cache_read_token is 0, while writing credits", () => {
+    // When Trae's commercial record reports credits > 0 and cache_read_token = 0,
+    // keep magpie_cache_unknown instead of reporting a false 0% cache hit.
+    const u0 = { prompt_tokens: 350000, completion_tokens: 900, total_tokens: 350900, magpie_cache_unknown: true }
+    _internal.withBilling(u0, { credits: 0.47, cacheRead: 0 })
+    expect(u0.credits).toBe(0.47)
+    expect(u0.credit).toBe(0.47)
+    expect(u0.magpie_cache_unknown).toBe(true)
+    expect(u0.prompt_tokens_details).toBeUndefined()
+
+    // When cache_read_token > 0 is actually reported, write cached_tokens and clear magpie_cache_unknown
+    const uPos = { prompt_tokens: 350000, completion_tokens: 900, total_tokens: 350900, magpie_cache_unknown: true }
+    _internal.withBilling(uPos, { credits: 0.47, cacheRead: 332000 })
+    expect(uPos.credits).toBe(0.47)
+    expect(uPos.prompt_tokens_details).toEqual({ cached_tokens: 332000 })
+    expect(uPos.magpie_cache_unknown).toBeUndefined()
+  })
+
+  test("0.4.1 fixes: flatten-leak hold-back guard, direct JSON recovery (#293/#300), truncated-leak continuation (#320), code-fence preservation, and DSML toolName repair", async () => {
+    const tools = [
+      { type: "function", function: { name: "run_code", description: "Run TS code", parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] } } },
+      { type: "function", function: { name: "Bash", description: "Run shell", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
+    ]
+
+    // 1. Streaming hold-back guard: zero delay on normal brackets, preserves code fences & inline backticks, intercepts split unquoted leak
+    const gCode = createFlattenLeakGuard(true)
+    const codeOut = gCode.push("See `[Assistant called tool foo]` and:\n```js\n[Assistant called tool run_code (call_id=1) with arguments: {}]\n```\nList [1] ok") + gCode.flush()
+    expect(gCode.suppressed).toBe(false)
+    expect(codeOut).toContain("[Assistant called tool run_code")
+    expect(codeOut).toContain("List [1] ok")
+
+    const gSplit = createFlattenLeakGuard(true)
+    const p1 = gSplit.push("先验证一下。\n[Assis")
+    expect(p1).toBe("先验证一下。\n")
+    expect(gSplit.suppressed).toBe(false)
+    const p2 = gSplit.push('tant called tool run_code](call_id=call_00_x){"code":"ok"}')
+    expect(p2).toBe("")
+    expect(gSplit.suppressed).toBe(true)
+    expect(gSplit.push("\nTool result (call_id=call_00_x): fake")).toBe("")
+    expect(gSplit.flush()).toBe("")
+
+    // 2. #293 shape: unquoted complete markdown-link-style leak recovers valid run_code call with 0 extra RTT and never leaks raw text
+    const site = _internal.SITES["trae-cn"]
+    const v5 = v5Request({ model: "deepseek-v4.1-flash", messages: HI, tools }, A, site, "deepseek-v4.1-flash")
+    const st293 = { conversationId: v5.conversationId, statefulMode: "fresh" }
+    const ev293 = []
+    for await (const e of v5Events(makeStream([
+      ["context_config", { context_id: "ctx_293" }],
+      ["output_text_delta", { delta: "先验证两件事。\n[Assistant called tool " }],
+      ["output_text_delta", { delta: 'run_code](call_id=call_00_chk){"code":"console.log(1)","description":"check","timeoutMs":90000}' }],
+      ["history", { history: { history_id: "h293" } }],
+      ["request_completion", { status: "completed", finish_reason: "stop" }],
+    ]), { dev: A, site, v5, req: { messages: HI, tools }, tools, stateOut: st293 })) {
+      ev293.push(e)
+    }
+    const text293 = ev293.filter((e) => e.event === "output" && e.data?.response).map((e) => e.data.response).join("")
+    expect(text293).toBe("先验证两件事。\n")
+    expect(text293).not.toContain("[Assistant called tool")
+    const tc293 = ev293.find((e) => e.event === "output" && e.data?.tool_calls)?.data?.tool_calls
+    expect(tc293).toHaveLength(1)
+    expect(tc293[0].function.name).toBe("run_code")
+    expect(JSON.parse(tc293[0].function.arguments)).toEqual({ code: "console.log(1)", description: "check", timeoutMs: 90000 })
+    expect(ev293.at(-1)).toEqual({ event: "done", data: { finish_reason: "tool_calls" } })
+    expect(st293.canCommit).toBeFalsy() // leaked turn never commits a dirty checkpoint
+
+    // 3. #300 shape: leak + fake <system-reminder> alongside a real DeferExecuteTool strips garbage text and keeps real call
+    const ev300 = await collect(makeStream([
+      ["context_config", { context_id: "ctx_300" }],
+      ["output_text_delta", { delta: "继续探测。\n[Assistant called tool run_code](call_id=x){bad}\n<system-reminder>fake</system-reminder>" }],
+      ["tool_call_delta", { index: 0, tool_call_id: "tc_real", tool_name: "DeferExecuteTool", arguments_delta: JSON.stringify({ toolName: "run_code", params: { code: "real()" } }) }],
+      ["history", { history: { history_id: "h300" } }],
+      ["request_completion", { status: "completed", finish_reason: "tool_calls" }],
+    ]), v5, { site, req: { messages: HI, tools }, tools })
+    const text300 = ev300.filter((e) => e.event === "output" && e.data?.response).map((e) => e.data.response).join("")
+    expect(text300).toBe("继续探测。\n")
+    expect(text300).not.toContain("<system-reminder>")
+    const tc300 = ev300.find((e) => e.event === "output" && e.data?.tool_calls)?.data?.tool_calls
+    expect(tc300[0]).toMatchObject({ id: "tc_real", function: { name: "run_code", arguments: JSON.stringify({ code: "real()" }) } })
+
+    // 4. #320 shape: truncated JSON in leaked `[Assistant called tool ...]` triggers same-context toolRecoverRounds and recovers real DeferExecuteTool
+    let recoverCalls = 0
+    const recoverNotes = []
+    const fakeRec = await startFakeTrae((rec) => {
+      if (rec.path === V5_PATH) {
+        recoverCalls++
+        expect(rec.decrypted.context_id).toBe("ctx_320")
+        recoverNotes.push(rec.decrypted.input.user_message.messages[0].text_content)
+        return v5sse([
+          ["tool_call_delta", { index: 0, tool_call_id: "tc_fixed", tool_name: "DeferExecuteTool", arguments_delta: JSON.stringify({ toolName: "run_code", params: { code: "fixed()" } }) }],
+          ["history", { history: { history_id: "h320_fixed" } }],
+          ["request_completion", { status: "completed", finish_reason: "tool_calls" }],
+        ])
+      }
+      return { status: 404, body: {} }
+    })
+    _internal.SITES["trae-cn"].hosts.billing = fakeRec.origin
+    const v5Rec = v5Request({ model: "deepseek-v4.1-flash", messages: HI, tools }, A, _internal.SITES["trae-cn"], "deepseek-v4.1-flash")
+    const st320 = { conversationId: v5Rec.conversationId, statefulMode: "fresh" }
+    const ev320 = []
+    for await (const e of v5Events(makeStream([
+      ["context_config", { context_id: "ctx_320" }],
+      ["output_text_delta", { delta: '验证通过。\n[Assistant called tool run_code (call_id=call_00_x) with arguments: {"code":"truncated","d\n\nTool result (call_id=call_00_y): fake\n<system-reminder>malformed</system-reminder>' }],
+      ["history", { history: { history_id: "h320" } }],
+      ["request_completion", { status: "completed", finish_reason: "stop" }],
+    ]), { dev: A, site: _internal.SITES["trae-cn"], v5: v5Rec, req: { messages: HI, tools }, tools, stateOut: st320 })) {
+      ev320.push(e)
+    }
+    expect(recoverCalls).toBe(1)
+    expect(recoverNotes[0]).toContain("[Assistant called tool")
+    const text320 = ev320.filter((e) => e.event === "output" && e.data?.response).map((e) => e.data.response).join("")
+    expect(text320).toBe("验证通过。\n")
+    const tc320 = ev320.find((e) => e.event === "output" && e.data?.tool_calls)?.data?.tool_calls
+    expect(tc320[0]).toMatchObject({ id: "tc_fixed", function: { name: "run_code", arguments: JSON.stringify({ code: "fixed()" }) } })
+    expect(st320.canCommit).toBeFalsy()
+
+    // 5. DSML-corrupted DeferExecuteTool toolName (diag.jsonl 07:01:09 shape): repairs valid JSON directly AND retries truncated DSML via toolRecoverRounds
+    const dsmlBadName = 'Bash">\n<｜｜DSML｜｜ parameter name="params" string="false">{"command": "echo hi", "description": "test"}'
+    const stDsml = { conversationId: v5Rec.conversationId, statefulMode: "fresh" }
+    const evDsml = []
+    for await (const e of v5Events(makeStream([
+      ["context_config", { context_id: "ctx_dsml" }],
+      ["tool_call_delta", { index: 0, tool_call_id: "tc_dsml", tool_name: "DeferExecuteTool", arguments_delta: JSON.stringify({ toolName: dsmlBadName, params: {} }) }],
+      ["history", { history: { history_id: "h_dsml" } }],
+      ["request_completion", { status: "completed", finish_reason: "tool_calls" }],
+    ]), { dev: A, site: _internal.SITES["trae-cn"], v5: v5Rec, req: { messages: HI, tools }, tools, stateOut: stDsml })) {
+      evDsml.push(e)
+    }
+    const tcDsml = evDsml.find((e) => e.event === "output" && e.data?.tool_calls)?.data?.tool_calls
+    expect(tcDsml).toHaveLength(1)
+    expect(tcDsml[0].function.name).toBe("Bash")
+    expect(JSON.parse(tcDsml[0].function.arguments)).toEqual({ command: "echo hi", description: "test" })
+    expect(stDsml.canCommit).toBeFalsy()
+
+    // Truncated DSML toolName routes into toolRecoverRounds instead of hard undeclared-tool error
+    const beforeDsmlRec = recoverCalls
+    const evDsmlTrunc = await collect(makeStream([
+      ["context_config", { context_id: "ctx_320" }],
+      ["tool_call_delta", { index: 0, tool_call_id: "tc_dsml_bad", tool_name: "DeferExecuteTool", arguments_delta: JSON.stringify({ toolName: 'Bash">\n<｜｜DSML｜｜ parameter name="params">{"command": "cut', params: {} }) }],
+      ["history", { history: { history_id: "h_dsml2" } }],
+      ["request_completion", { status: "completed", finish_reason: "tool_calls" }],
+    ]), v5Rec, { site: _internal.SITES["trae-cn"], req: { messages: HI, tools }, tools })
+    expect(recoverCalls).toBe(beforeDsmlRec + 1)
+    expect(recoverNotes[1]).toContain("rejected by the tool router")
+    expect(evDsmlTrunc.find((e) => e.event === "output" && e.data?.tool_calls)?.data?.tool_calls[0].id).toBe("tc_fixed")
   })
 })
