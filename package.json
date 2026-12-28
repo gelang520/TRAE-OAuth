@@ -1,7 +1,7 @@
 {
   "name": "trae-oauth",
-  "version": "0.3.1",
-  "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — encrypted V5 channel with mode_type=2 large context (up to ~650k tokens / 3.8 MB via environment_context offload), overflow failover, billing settlement, and agent-v3 fallback.",
+  "version": "0.4.0",
+  "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — hybrid stateful encrypted V5 channel (context_id + history_id_list + tool_results) with mode_type=2 large context, light in-turn reasoning replay fallback, overflow failover, delta billing settlement, and agent-v3 fallback.",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -11,6 +11,7 @@
     "index.mjs",
     "agentv3.mjs",
     "v5bridge.mjs",
+    "v5session.mjs",
     "v5template.json",
     "opencode.mjs",
     "opencode2.mjs",

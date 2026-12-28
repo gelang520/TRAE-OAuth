@@ -1,6 +1,6 @@
-# trae-oauth 架构与维护说明（0.3.1）
+# trae-oauth 架构与维护说明（0.4.0）
 
-包名 `trae-oauth`，版本 `0.3.1`，MIT 协议。
+包名 `trae-oauth`，版本 `0.4.0`，MIT 协议。
 
 ## 加载方式
 
@@ -8,7 +8,12 @@ Magpie 以本地目录路径或 GitHub 仓库加载本插件，provider id 为 `
 
 ## 模块分工
 
+- `v5session.mjs`：有状态 V5 会话规范化哈希与检查点缓存模块（零网络依赖）。
+  - `canonicalMsg` / `hashMessages` / `extendPrefixHash`：按换行归一化、保留代码缩进、忽略 `reasoning_content`/思考块并涵盖文本/图片 SHA-256 与规范化 `tool_calls` 参数；`isSystemReminderUserMsg` 严格匹配平衡 `<system-reminder>` 块；`toolsSignature` 覆盖 `tool_choice` 与完整工具 schema。
+  - `V5SessionStore`：按 `${bucket}|${postPrefixHash}` 索引不可变检查点（LRU 上限 1024，2 小时活跃 TTL），支持并行子代理隔离、原生 `history_id_list` 回滚以及按 `conversationId` 批量作废。
 - `v5bridge.mjs` + `v5template.json`：Trae CN 个人账号主通道（`POST https://api5-normal.mchost.guru/api/agent/v5/generate`）。
+  - `planV5Stateful` + `v5Request`：三模式混合引擎（`tool_results` 同回合增量续传 / `user_followup` 跨回合复用 `history_id_list` 与新 `user_message_id` / `fresh` 全量重建）；`tool_results` 支持并行多工具、≤1 MB `ToolResult.images` 内联传图与尾部 `<system-reminder>` 折叠；`fresh` 路径经 `prepareV5Messages` 回传受 `TRAE_V5_REASONING_MAX_CHARS`（默认 48,000 字符）限制的当前活跃回合思考。
+  - `v5Events` + `finalizeV5Session`：入口从 `v5.obj` 预置 `ctxState`/`seenHistIds`；仅在 `openai()` 经 `parts()`/`ending()` 最终化且无直调恢复、无孤立工具调用时提交检查点，并在发送 `finish_reason` 之前完成落盘。
   - AES-256-GCM 加密封装，版本头 `3.4.44 / 20261222`，`/api/agent/v5/generate` 不发送 `X-Helios` / `X-Medusa` / `X-Neptune`（带图回合的图片上传沿用 `agentv3.mjs:uploadImage`）。
   - 默认 `mode_type = 2`，`variables.input` 与 `variables.raw_input` 置空，`current_time` 锚定北京时间当日 `00:00:00` 保证 KV-Cache 前缀稳定。
   - 提示词 ≤ `1,450,000` UTF-8 字节直接走 `user_message.messages[0].text_content`；超过 `1,450,000` 字节时经 `splitV5Prompt` 自动将历史前缀分流到 `variables.environment_context`、当前最新轮（含本轮图片）留在 `user_message`，总上限 `3,800,000` 字节（实测覆盖中英文 ~650K+ tokens）。
@@ -21,7 +26,8 @@ Magpie 以本地目录路径或 GitHub 仓库加载本插件，provider id 为 `
   - 仅消费级 Trae CN 预设模型启用 V5；企业席位与企业内置模型保持原有控制台/直连路径（直连仅允许 `https:` 或本机回环）。
   - 维护按 `(cfg, fn)` 分桶、1 小时 TTL、上限 256 项的 `v5Mode0` 降级缓存与 `v5FnMiss` 跳过缓存。
   - 服务端 `4026`/`4044` 经 `v5Status` 与 `failure()`/`openai()` 统一映射为 HTTP `400` + `code: "context_length_exceeded"`（优先级高于 `429` 限流判定）。
-  - V5 回合按 `turn.user_message_id` 调用 `turnBilling(..., { fresh: true })` 回填真实 `credits` 与 `prompt_tokens_details.cached_tokens`。
+  - V5 回合按 `turn.user_message_id` 调用 `turnBilling`（同键异步串行 + `keepBaseline` + `continuation` 差分防护）回填真实 `credits` 与 `prompt_tokens_details.cached_tokens`，避免同回合多跳 `tool_results` 重复计费。
+  - 开流前遇有状态会话失效（`5100013` / `4001` / `4026` / `4044` / `5900000` 等，排除鉴权/限流/超时/`trae_task_unavailable`/`v5_tool_call_lost`）优先作废会话并透明降级 `fresh` 重试，防止污染 `v5Mode0` 与 `v5FnMiss` 缓存。
   - OAuth 成功页在 `$XDG_CONFIG_HOME` / `~/.config/trae-oauth/.star-hinted` 写入一次性标记（`wx` 原子创建）。
 - `agentv3.mjs`：保留加固版 agent-v3 任务通道（支持 `TRAE_TRANSPORT=v3` 强制切换或 V5 返回 404 时应急回退），支持 3.8 MB 提示词上限与 `Task` 子代理映射。
 - `v5bridge.test.mjs`：核心协议、溢出、降级缓存、工具调用、企业隔离与结算回填单元测试（不打包进 npm `files`）。
@@ -29,6 +35,6 @@ Magpie 以本地目录路径或 GitHub 仓库加载本插件，provider id 为 `
 ## 校验命令
 
 ```sh
-node --check v5bridge.mjs agentv3.mjs index.mjs opencode.mjs opencode2.mjs
+node --check v5session.mjs v5bridge.mjs agentv3.mjs index.mjs opencode.mjs opencode2.mjs
 bun test v5bridge.test.mjs
 ```

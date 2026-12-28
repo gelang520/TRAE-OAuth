@@ -13,7 +13,7 @@ import { createDecipheriv, createHash, generateKeyPairSync, randomBytes, randomU
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { flatten, offeredOf, seal, uploadImage, v3Body, v3Headers, v3Parts, V3_PATH } from "./agentv3.mjs"
-import { isV5Overflow, v5DefaultModeType, v5Events, v5Images, v5MaxBytes, v5ModelAlias, v5OverflowMode, v5PromptBytes, v5Request, v5Status } from "./v5bridge.mjs"
+import { V5SessionStore, finalizeV5Session, isV5Overflow, planV5Stateful, v5DefaultModeType, v5Events, v5Images, v5MaxBytes, v5ModelAlias, v5OverflowMode, v5PromptBytes, v5Request, v5Status } from "./v5bridge.mjs"
 import { createServer, STATUS_CODES } from "node:http"
 import { homedir, release, version as osVersion } from "node:os"
 import { dirname, join } from "node:path"
@@ -3164,6 +3164,11 @@ function ownCharge(record, usage) {
   return record.output == null || record.output <= wrote + 64
 }
 
+// Per-(account, session) async serialization queue so back-to-back stateful
+// `tool_results` continuations sharing one `user_message_id` never overlap
+// their `turnBilling` baseline reads/writes.
+const billingLocks = new Map()
+
 // turnBilling is one turn's share of the conversation's record. wait bounds
 // how long the answer's end waits for it, so a slow settlement costs the
 // answer a bounded delay at most, never an open connection. A record that
@@ -3172,73 +3177,96 @@ function ownCharge(record, usage) {
 // is asked again within the wait, and a turn that never moved reports nothing
 // rather than a false 0: its share is then taken with the next turn's, which
 // is what keeps a real cache hit from reading as a 0% miss.
-async function turnBilling(a, site, session, { usage = null, signal = null, wait = BILLING_WAIT.body, fresh = false } = {}) {
+async function turnBilling(a, site, session, { usage = null, signal = null, wait = BILLING_WAIT.body, fresh = false, keepBaseline = !fresh, continuation = false } = {}) {
   if (!session) return null
   const key = accountWho(a) + "|" + session
-  const before = fresh ? null : (readings.get(key) ?? null)
-  const saw = before ? total(before) : null
-  // Trae's commercial record updates fields asynchronously: input_token can
-  // grow before cache_read_token and credits land (plugins#2565). Accepting
-  // an input-only record advances the baseline and freezes a false cached=0,
-  // so require cacheRead or credits to have moved before calling it settled.
-  // With no baseline, a record that isn't this turn's own charge (a
-  // conversation this plugin hasn't read) reports nothing either way: it is
-  // only the baseline, and is taken at once rather than waited on. A fresh
-  // single-turn session (askV3's random task.session_id) has no prior turns
-  // in it, so it always waits for cacheRead or credits and never needs the
-  // readings baseline map.
-  const settled = (r) =>
-    before
-      ? (r.cacheRead ?? 0) > (before.cacheRead ?? 0) || (r.credits ?? 0) > (before.credits ?? 0)
-      : (r.cacheRead ?? 0) > 0 || (r.credits ?? 0) > 0 || (!fresh && !ownCharge(r, usage))
-  const moved = (r) => r && (saw === null || total(r) > saw)
   const deadline = Date.now() + wait
-  let record = null
-  for (let attempt = 0; ; attempt++) {
-    record = await recordOf(a, site, session, signal, deadline - Date.now())
-    if (record === false) return null // a record Trae refused, or a cancelled turn: asking again will not settle it
-    if (record && saw !== null && total(record) < saw) {
-      // its books went back: another record (a new period, a reset), not
-      // this turn's share. It becomes the baseline, and this turn reports
-      // nothing of Trae's.
-      remember(key, record)
+  const prev = billingLocks.get(key)
+  let releaseLock = null
+  const myTurn = new Promise((r) => { releaseLock = r })
+  const chained = prev ? prev.catch(() => {}).then(() => myTurn) : myTurn
+  billingLocks.set(key, chained)
+  chained.finally(() => {
+    if (billingLocks.get(key) === chained) billingLocks.delete(key)
+  })
+  try {
+    if (prev) {
+      const rem = deadline - Date.now()
+      if (rem <= 0 || signal?.aborted) return null
+      let timer = null
+      let onAbort = null
+      try {
+        await Promise.race([
+          prev.catch(() => {}),
+          new Promise((r) => { timer = setTimeout(r, rem); timer.unref?.() }),
+          ...(signal ? [new Promise((r) => { onAbort = r; signal.addEventListener("abort", r, { once: true }) })] : []),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort)
+      }
+      if (signal?.aborted || Date.now() >= deadline) return null
+    }
+    const before = fresh ? null : (readings.get(key) ?? null)
+    const saw = before ? total(before) : null
+    // Trae's commercial record updates fields asynchronously: input_token can
+    // grow before cache_read_token and credits land (plugins#2565). Accepting
+    // an input-only record advances the baseline and freezes a false cached=0,
+    // so require cacheRead or credits to have moved before calling it settled.
+    const settled = (r) =>
+      before
+        ? (r.cacheRead ?? 0) > (before.cacheRead ?? 0) || (r.credits ?? 0) > (before.credits ?? 0)
+        : (r.cacheRead ?? 0) > 0 || (r.credits ?? 0) > 0 || (!fresh && !continuation && !ownCharge(r, usage))
+    const moved = (r) => r && (saw === null || total(r) > saw)
+    let record = null
+    for (let attempt = 0; ; attempt++) {
+      record = await recordOf(a, site, session, signal, deadline - Date.now())
+      if (record === false) return null // a record Trae refused, or a cancelled turn: asking again will not settle it
+      if (record && saw !== null && total(record) < saw) {
+        // its books went back: another record (a new period, a reset), not
+        // this turn's share. It becomes the baseline, and this turn reports
+        // nothing of Trae's.
+        if (keepBaseline) remember(key, record)
+        return null
+      }
+      if (moved(record) && settled(record)) break // this turn's charge is in it
+      const left = deadline - Date.now() - BILLING_LAST
+      if (left <= 0 || signal?.aborted) break
+      await new Promise((r) => setTimeout(r, Math.min(left, BILLING_SETTLE[Math.min(attempt, BILLING_SETTLE.length - 1)])))
+    }
+    const whole = moved(record) && settled(record)
+    if (traeDebug()) console.error(`trae debug: billing ${String(session).slice(0, 8)} ${record ? `in=${record.input} out=${record.output} cache=${record.cacheRead} credits=${record.credits}${whole ? "" : " (not settled)"}` : "no settled record"}${before ? " (a baseline is held)" : ""}`)
+    if (!whole) {
+      // never settled. Against a baseline, the baseline stays: the next turn's
+      // share takes this one's. With none, a record that moved but is still
+      // half-written becomes the baseline, so the next turn has one to take
+      // its share from (what is still to come of this turn goes into it), and
+      // this turn reports nothing.
+      if (keepBaseline && saw === null && moved(record)) remember(key, record)
       return null
     }
-    if (moved(record) && settled(record)) break // this turn's charge is in it
-    const left = deadline - Date.now() - BILLING_LAST
-    if (left <= 0 || signal?.aborted) break
-    await new Promise((r) => setTimeout(r, Math.min(left, BILLING_SETTLE[Math.min(attempt, BILLING_SETTLE.length - 1)])))
+    if (keepBaseline) remember(key, record)
+    const asked = Number(usage?.prompt_tokens) || 0
+    const clampCache = (n) => (n == null ? null : asked > 0 ? Math.min(n, asked) : n)
+    if (!before) {
+      // A stateful continuation (`tool_results`) with no prior baseline (e.g.
+      // Hop 1 timed out or was cancelled before settling) must never attribute
+      // an unbaselined cumulative record via ownCharge: store as baseline only.
+      if (continuation) return null
+      if (fresh && record.cacheRead != null && asked > 0 && record.input > asked) return { credits: record.credits, cacheRead: clampCache(Math.round((record.cacheRead * asked) / record.input)) }
+      return fresh || ownCharge(record, usage) ? { credits: record.credits, cacheRead: clampCache(record.cacheRead) } : null
+    }
+    const share = (now, then) => Math.max(0, (now ?? 0) - (then ?? 0))
+    let deltaCache = record.cacheRead == null ? null : share(record.cacheRead, before.cacheRead)
+    const deltaIn = record.input != null && before.input != null ? share(record.input, before.input) : 0
+    if (deltaCache != null && asked > 0 && deltaIn > asked) {
+      deltaCache = Math.round((deltaCache * asked) / deltaIn)
+    }
+    const cacheRead = clampCache(deltaCache)
+    return { credits: Math.round(share(record.credits, before.credits) * 1e6) / 1e6, cacheRead }
+  } finally {
+    releaseLock?.()
   }
-  const whole = moved(record) && settled(record)
-  if (traeDebug()) console.error(`trae debug: billing ${String(session).slice(0, 8)} ${record ? `in=${record.input} out=${record.output} cache=${record.cacheRead} credits=${record.credits}${whole ? "" : " (not settled)"}` : "no settled record"}${before ? " (a baseline is held)" : ""}`)
-  if (!whole) {
-    // never settled. Against a baseline, the baseline stays: the next turn's
-    // share takes this one's. With none, a record that moved but is still
-    // half-written becomes the baseline, so the next turn has one to take
-    // its share from (what is still to come of this turn goes into it), and
-    // this turn reports nothing.
-    if (!fresh && saw === null && moved(record)) remember(key, record)
-    return null
-  }
-  if (!fresh) remember(key, record)
-  const asked = Number(usage?.prompt_tokens) || 0
-  const clampCache = (n) => (n == null ? null : asked > 0 ? Math.min(n, asked) : n)
-  if (!before) {
-    // no baseline for this conversation: a record that holds only this turn's
-    // own prompt and reply is this turn's charge - a conversation this plugin
-    // has not read before, or one whose session names the turn (a caller that
-    // names no conversation) - and is reported as it is. One that holds more
-    // is the conversation's, and is only the baseline of the turns after it.
-    // A fresh session's turn of several calls is booked with every call's
-    // prompt together, while its usage has the first one's (turnUsage), so
-    // its cache is taken at that share: clamped alone, it would read as a
-    // prompt that came from the cache whole.
-    if (fresh && record.cacheRead != null && asked > 0 && record.input > asked) return { credits: record.credits, cacheRead: clampCache(Math.round((record.cacheRead * asked) / record.input)) }
-    return fresh || ownCharge(record, usage) ? { credits: record.credits, cacheRead: clampCache(record.cacheRead) } : null
-  }
-  const share = (now, then) => Math.max(0, (now ?? 0) - (then ?? 0))
-  const cacheRead = record.cacheRead == null ? null : clampCache(share(record.cacheRead, before.cacheRead))
-  return { credits: share(record.credits, before.credits), cacheRead }
 }
 
 let callSeq = 0
@@ -4755,25 +4783,40 @@ function withBilling(usage, bill) {
 // moment the agent goes away (a tool call made, a request cancelled): a
 // generator's return can't break a read that is already waiting, so the
 // fetch itself is what has to be stopped
-async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) {
+async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null, onFinalize = null) {
   const id = "chatcmpl-" + randomBytes(12).toString("hex")
   const created = Math.floor(Date.now() / 1000)
   const model = req.model
+  let finalized = false
+  const finishOnce = (info) => {
+    if (finalized) return
+    finalized = true
+    try { onFinalize?.(info) } catch {}
+  }
   if (!req.stream) {
     let text = ""
     let reasoning = ""
     const calls = []
     let usage = null
     let finish = ""
-    for await (const p of it) {
-      if (p.error) return failure(site, v5Status(p.code, 502), p.code, p.error)
-      if (p.text) text += p.text
-      if (p.reasoning) reasoning += p.reasoning
-      if (p.call) calls.push(p.call)
-      if (p.usage) usage = p.usage
-      if (p.finish) finish = p.finish
+    try {
+      for await (const p of it) {
+        if (p.error) {
+          finishOnce({ failed: true })
+          return failure(site, v5Status(p.code, 502), p.code, p.error)
+        }
+        if (p.text) text += p.text
+        if (p.reasoning) reasoning += p.reasoning
+        if (p.call) calls.push(p.call)
+        if (p.usage) usage = p.usage
+        if (p.finish) finish = p.finish
+      }
+    } catch (e) {
+      finishOnce({ failed: true })
+      throw e
     }
     const end = ending(calls, finish, usage, limit, cut)
+    finishOnce({ failed: false, text, calls: end.calls, finish: end.finish, dropped: end.dropped })
     if (usage && billing) withBilling(usage, await billing(usage))
     const message = { role: "assistant", content: text || (end.calls.length ? null : "") }
     if (reasoning) message.reasoning_content = reasoning
@@ -4798,6 +4841,7 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
   let keep = null
   const stream = new ReadableStream({
     async start(ctl) {
+      let text = ""
       let calls = 0
       const sent = []
       // a call whose arguments aren't whole JSON is held to the end: only
@@ -4833,7 +4877,10 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
             failed = true
             break
           }
-          if (p.text) put(chunk({ content: p.text }))
+          if (p.text) {
+            text += p.text
+            put(chunk({ content: p.text }))
+          }
           if (p.reasoning) put(chunk({ reasoning_content: p.reasoning }))
           if (p.call) {
             if (wholeArgs(p.call.arguments)) putCall(p.call)
@@ -4842,16 +4889,23 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
           if (p.usage) usage = p.usage
           if (p.finish) finish = p.finish
         }
-        if (!failed) {
+        if (!failed && !gone) {
           const end = ending([...sent, ...held], finish, usage, limit, cut)
           if (!end.dropped) for (const c of held) putCall(c)
+          // Commit stateful checkpoint BEFORE emitting finish_reason and
+          // BEFORE awaiting billing so fast clients firing Hop 2 on
+          // finish_reason always find the committed checkpoint.
+          finishOnce({ failed: false, text, calls: end.calls, finish: end.finish, dropped: end.dropped })
           put(chunk({}, end.finish))
           // the settled charge is read after the finish, so a bill Trae
           // settles a moment later doesn't hold the answer's end back
           if (usage && billing) withBilling(usage, await billing(usage))
           if (usage) put(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [], usage })}\n\n`))
+        } else {
+          finishOnce({ failed: true })
         }
       } catch (e) {
+        finishOnce({ failed: true })
         try {
           put(error(e?.message ?? e))
         } catch {}
@@ -4864,6 +4918,7 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
     },
     cancel() {
       gone = true
+      finishOnce({ failed: true })
       clearInterval(keep)
       abort?.()
       it.return?.()
@@ -5542,6 +5597,8 @@ const makePlugin = (site) => async ({ client }) => {
   const V5_CACHE_MAX = 256
   const v5Mode0 = new Map()
   const v5FnMiss = new Map()
+  // Per-plugin-instance stateful V5 checkpoint store (bounded LRU, 2h TTL).
+  const v5Sessions = new V5SessionStore()
   const v5CacheHas = (map, key) => {
     const at = map.get(key)
     if (at == null) return false
@@ -6693,24 +6750,10 @@ const makePlugin = (site) => async ({ client }) => {
             // preset models. Set TRAE_TRANSPORT=v3 to force legacy agent-v3.
             const v3ModeForced = String(process.env.TRAE_TRANSPORT ?? "").trim().toLowerCase() === "v3"
             const v5Allowed = site.id === "trae-cn" && !isEnterprise(a, site) && !enterpriseModel(entry) && !!site.hosts.billing && !v3ModeForced
-            // Precheck prompt byte ceiling before uploading images or hitting
-            // upstream, so oversized prompts fail over to another routing-group
-            // member as OpenAI 400 context_length_exceeded without account cooldown.
-            if (v5Allowed) {
-              if (v5OverflowMode() === "error") {
-                const promptBytes = v5PromptBytes(req.messages, sees, null, req)
-                const maxBytes = v5MaxBytes()
-                if (promptBytes > maxBytes) {
-                  return errorResponse(
-                    400,
-                    `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${maxBytes} bytes Trae CN v5 accepts`,
-                    signIn,
-                    {},
-                    { type: "invalid_request_error", code: "context_length_exceeded" },
-                  )
-                }
-              }
-            } else if (site.id === "trae-cn" && !isEnterprise(a, site)) {
+            // Legacy agent-v3 byte precheck (V5 runs its own precheck after
+            // stateful planning so incremental tool_results / user_followup
+            // turns are not rejected by the stateless full-prompt ceiling).
+            if (!v5Allowed && site.id === "trae-cn" && !isEnterprise(a, site)) {
               const promptBytes = promptBytesOf(req.messages, sees)
               if (promptBytes > TRAE_PROMPT_MAX) {
                 return errorResponse(
@@ -6970,11 +7013,10 @@ const makePlugin = (site) => async ({ client }) => {
               const host = hostOf(a)
               let refused = false
               const fnOrder = v5Allowed && fns.includes("solo_agent") ? ["solo_agent", ...fns.filter((f) => f !== "solo_agent")] : fns
-              let v5ids = null
-              const imagesUp = async (dev, say) => {
+              const imagesUp = async (dev, say, msgs = req.messages) => {
                 const up = AbortSignal.any([ac.signal, AbortSignal.timeout(UPLOAD_WAIT)])
                 try {
-                  return await v5Images(req.messages, (image) => uploadImage(dev, site, image, { signal: up }))
+                  return await v5Images(msgs, (image) => uploadImage(dev, site, image, { signal: up }))
                 } catch (e) {
                   if (ac.signal.aborted) throw e
                   say(`an image wasn't uploaded (${e?.message ?? e})`)
@@ -7025,15 +7067,61 @@ const makePlugin = (site) => async ({ client }) => {
                 }
                 device: for (;;) {
                 let modeTried0 = false
+                let statefulForceFresh = false
+                let v5FreshIds = null
                 mode: for (;;) {
                 const rid = randomUUID()
                 const v5say = (m) => { if (traeDebug()) console.error(`trae debug: request ${rid} v5 ${m}`) }
                 const v5able = v5Allowed && !v5absent
-                if (v5able && sees) v5ids ??= await imagesUp(dev, v5say)
                 const v5CfgKey = v5ModelAlias(sent.config_name || req.model)
                 const v5CacheKey = `${v5CfgKey}|${fn}`
                 const requestedModeType = modeTried0 || v5CacheHas(v5Mode0, v5CacheKey) ? 0 : v5DefaultModeType()
-                const v5 = v5able ? v5Request(req, dev, site, sent.config_name || req.model, { effort: effortOf(levels, req.reasoning_effort ?? req.reasoningEffort) || "", sees, imageIds: v5ids, fn, log: v5say, modeType: requestedModeType }) : null
+                const reqEffort = effortOf(levels, req.reasoning_effort ?? req.reasoningEffort) || ""
+                const v5Plan = v5able
+                  ? planV5Stateful(req, {
+                      store: v5Sessions,
+                      accountKey: `${who}|${dev.deviceId ?? ""}`,
+                      cfg: v5CfgKey,
+                      fn,
+                      modeType: requestedModeType,
+                      sees,
+                      effort: reqEffort,
+                      forceFresh: statefulForceFresh,
+                    })
+                  : null
+                if (v5able && v5Plan?.mode === "fresh" && v5OverflowMode() === "error") {
+                  const promptBytes = v5PromptBytes(req.messages, sees, null, req)
+                  const maxBytes = v5MaxBytes()
+                  if (promptBytes > maxBytes) {
+                    return errorResponse(
+                      400,
+                      `${site.realm}: prompt is too long: ${promptBytes} UTF-8 bytes, more than the maximum context length of ${maxBytes} bytes Trae CN v5 accepts`,
+                      signIn,
+                      {},
+                      { type: "invalid_request_error", code: "context_length_exceeded" },
+                    )
+                  }
+                }
+                let reqImageIds = null
+                if (v5able && sees) {
+                  if (v5Plan?.mode === "fresh") {
+                    v5FreshIds ??= await imagesUp(dev, v5say, req.messages)
+                    reqImageIds = v5FreshIds
+                  } else if (v5Plan?.mode === "user_followup" && v5Plan.hasImages) {
+                    reqImageIds = await imagesUp(dev, v5say, v5Plan.trailingUsers)
+                  }
+                }
+                const v5 = v5able
+                  ? v5Request(req, dev, site, sent.config_name || req.model, {
+                      effort: reqEffort,
+                      sees,
+                      imageIds: reqImageIds,
+                      fn,
+                      log: v5say,
+                      modeType: requestedModeType,
+                      plan: v5Plan,
+                    })
+                  : null
                 if (v5?.overflow) {
                   return errorResponse(
                     400,
@@ -7046,6 +7134,7 @@ const makePlugin = (site) => async ({ client }) => {
                 if (v5able && !v5) {
                   return errorResponse(400, `${site.realm}: empty prompt`, signIn)
                 }
+                if (v5) v5say(`mode=${v5.statefulMode} hist=${v5.obj.history_id_list?.length ?? 0} ctx=${v5.obj.context_id ? "yes" : "no"}`)
                 if (!v5) debugSent(host + "/api/agent/v3/llm_utils_chat", rid, sent)
                 const askLegacyChat = () => askTrae(host + "/api/agent/v3/llm_utils_chat", {
                   method: "POST",
@@ -7054,13 +7143,14 @@ const makePlugin = (site) => async ({ client }) => {
                   signal: ac.signal,
                 }, { signal: ac.signal, note: rid, open: (body) => parts(sse(body), Array.isArray(req.tools) ? req.tools : []) })
                 let v5on = !!v5
+                const v5StateOut = v5 ? { conversationId: v5.conversationId || "", statefulMode: v5.statefulMode } : null
                 let ask = v5
                   ? await askTrae(v5.url, {
                       method: "POST",
                       headers: v5.headers,
                       body: v5.body,
                       signal: ac.signal,
-                    }, { signal: ac.signal, note: rid, open: (body) => parts(v5Events(body, { dev, site, v5, req, tools: Array.isArray(req.tools) ? req.tools : [], signal: ac.signal, log: v5say }), Array.isArray(req.tools) ? req.tools : []) })
+                    }, { signal: ac.signal, note: rid, open: (body) => parts(v5Events(body, { dev, site, v5, req, tools: Array.isArray(req.tools) ? req.tools : [], signal: ac.signal, log: v5say, stateOut: v5StateOut }), Array.isArray(req.tools) ? req.tools : []) })
                   : await askLegacyChat()
                 if (v5 && ask.res.status === 404) {
                   ask.res.body?.cancel?.().catch(() => {})
@@ -7082,6 +7172,21 @@ const makePlugin = (site) => async ({ client }) => {
                 }
                 const res = ask.res
                 const errHost = v5on ? site.hosts.billing : host
+                // Stateful self-healing MUST run before mode_type=2 downgrade
+                // and v5FnMiss caching so an expired/rejected cloud context_id
+                // or history_id_list never poisons v5Mode0 or v5FnMiss.
+                const canStatefulRecover = (code, rawStatus, plan) =>
+                  v5on && v5.statefulMode !== "fresh" && !statefulForceFresh &&
+                  plan == null &&
+                  !["V5_STALL", "trae_task_unavailable", "v5_tool_call_lost"].includes(String(code ?? "")) &&
+                  ![401, 403, 404, 429, 503, 504].includes(rawStatus) &&
+                  !lapsedCode(code, site) && !quotaCode(code) && !REFUSED.includes(code) && String(code ?? "") !== "1005"
+                const shouldInvalidateStateful = (code, rawStatus) =>
+                  v5on && v5.statefulMode !== "fresh" && (
+                    v5StateOut?.invalidate ||
+                    rawStatus === 504 ||
+                    ["V5_STALL", "trae_task_unavailable", "v5_tool_call_lost"].includes(String(code ?? ""))
+                  )
                 const canDowngrade = (code, rawStatus) =>
                   v5on && v5.modeType === 2 && !modeTried0 &&
                   !isV5Overflow(code) && String(code ?? "") !== "V5_STALL" &&
@@ -7092,8 +7197,16 @@ const makePlugin = (site) => async ({ client }) => {
                 if (!res.ok) {
                   const text = await res.text()
                   const e = errorOf(text)
+                  const pPlan = planOfText(text)
                   if (traeDebug()) console.error(`trae debug: request ${rid} function ${fn} refused ${res.status} code=${e.code} message=${JSON.stringify(e.message)}`)
-                  why = keptRefusal(why, { status: v5on ? v5Status(e.code, res.status) : res.status, code: e.code, message: e.message || text.trim().slice(0, 300), host: errHost, plan: planOfText(text) })
+                  if (canStatefulRecover(e.code, res.status, pPlan)) {
+                    v5Sessions.invalidateConversation(v5.conversationId)
+                    statefulForceFresh = true
+                    v5say(`stateful ${v5.statefulMode} refused (${res.status} code=${e.code}); invalidating session and retrying fresh`)
+                    continue mode
+                  }
+                  if (shouldInvalidateStateful(e.code, res.status)) v5Sessions.invalidateConversation(v5.conversationId)
+                  why = keptRefusal(why, { status: v5on ? v5Status(e.code, res.status) : res.status, code: e.code, message: e.message || text.trim().slice(0, 300), host: errHost, plan: pPlan })
                   last = failure(site, why.status, why.code, why.message)
                   if (v5on && isV5Overflow(e.code)) break fns
                   if (canDowngrade(e.code, res.status)) {
@@ -7115,8 +7228,16 @@ const makePlugin = (site) => async ({ client }) => {
                   // an answer that isn't a stream is an error in a 200
                   const body = await res.text()
                   const e = chatError(body)
+                  const pPlan = planOfText(body)
                   if (traeDebug()) console.error(`trae debug: request ${rid} function ${fn} refused code=${e.code} message=${JSON.stringify(e.message)}`)
-                  why = keptRefusal(why, { status: v5on ? v5Status(e.code, 502) : 502, code: e.code, message: e.message, host: errHost, plan: planOfText(body) })
+                  if (canStatefulRecover(e.code, 502, pPlan)) {
+                    v5Sessions.invalidateConversation(v5.conversationId)
+                    statefulForceFresh = true
+                    v5say(`stateful ${v5.statefulMode} refused in 200 JSON (code=${e.code}); invalidating session and retrying fresh`)
+                    continue mode
+                  }
+                  if (shouldInvalidateStateful(e.code, 502)) v5Sessions.invalidateConversation(v5.conversationId)
+                  why = keptRefusal(why, { status: v5on ? v5Status(e.code, 502) : 502, code: e.code, message: e.message, host: errHost, plan: pPlan })
                   last = failure(site, why.status, why.code, why.message)
                   if (v5on && isV5Overflow(e.code)) break fns
                   if (canDowngrade(e.code, 502)) {
@@ -7140,6 +7261,13 @@ const makePlugin = (site) => async ({ client }) => {
                   it.return?.()
                   res.body?.cancel?.().catch(() => {})
                   if (traeDebug()) console.error(`trae debug: request ${rid} function ${fn} refused in the stream code=${err.code} message=${JSON.stringify(err.error)} extra=${JSON.stringify(err.extra ?? null)}`)
+                  if (canStatefulRecover(err.code, 502, err.plan ?? null)) {
+                    v5Sessions.invalidateConversation(v5.conversationId)
+                    statefulForceFresh = true
+                    v5say(`stateful ${v5.statefulMode} refused in stream (code=${err.code}); invalidating session and retrying fresh`)
+                    continue mode
+                  }
+                  if (shouldInvalidateStateful(err.code, 502)) v5Sessions.invalidateConversation(v5.conversationId)
                   why = keptRefusal(why, { status: v5on ? v5Status(err.code, 502) : 502, code: err.code, message: err.error, host: errHost, plan: err.plan ?? null })
                   last = failure(site, why.status, why.code, why.message)
                   if (v5on && isV5Overflow(err.code)) break fns
@@ -7204,12 +7332,22 @@ const makePlugin = (site) => async ({ client }) => {
                   const p = parts(sse(r.body), Array.isArray(req.tools) ? req.tools : [])
                   return traeDebug() ? debugEnd(id, p, body.max_tokens || 0, cut) : p
                 }
-                // A v5 turn's settled record is keyed by turn.user_message_id
-                // (its conversation_id is fresh per turn) and supplies both
-                // real cache_read_token and credits_float (PR #3038).
+                // A v5 turn's settled record is keyed by turn.user_message_id.
+                // Fresh / user_followup turns establish a new user_message_id
+                // and keep their settled record as a baseline so subsequent
+                // `tool_results` hops reusing that user_message_id report exact
+                // per-hop deltas without double-counting credits or cache_read.
                 const billSession = v5on ? (v5?.obj?.turn?.user_message_id ?? "") : sent.session_id
-                const bill = (usage) => turnBilling(a, site, billSession, { usage, signal: ac.signal, wait: req.stream ? BILLING_WAIT.stream : BILLING_WAIT.body, fresh: !!v5on })
-                const out = await openai(req, cut ? continued(got, sent.max_tokens || 0, cut, more, req.model) : got, () => ac.abort(), site, sent.max_tokens || 0, cut, bill)
+                const bill = (usage) => turnBilling(a, site, billSession, {
+                  usage,
+                  signal: ac.signal,
+                  wait: req.stream ? BILLING_WAIT.stream : BILLING_WAIT.body,
+                  fresh: v5on ? !!v5.freshBilling : false,
+                  keepBaseline: true,
+                  continuation: v5on ? !v5.freshBilling : false,
+                })
+                const onFinalize = v5on && v5StateOut ? (info) => finalizeV5Session(v5Sessions, v5StateOut, info) : null
+                const out = await openai(req, cut ? continued(got, sent.max_tokens || 0, cut, more, req.model) : got, () => ac.abort(), site, sent.max_tokens || 0, cut, bill, onFinalize)
                 if (!out.headers.has("X-Magpie-Sign-In")) {
                   out.headers.set("X-Magpie-Sign-In", out.ok ? "renewed" : signIn)
                 }
