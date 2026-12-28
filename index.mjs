@@ -6698,7 +6698,7 @@ const makePlugin = (site) => async ({ client }) => {
             // member as OpenAI 400 context_length_exceeded without account cooldown.
             if (v5Allowed) {
               if (v5OverflowMode() === "error") {
-                const promptBytes = v5PromptBytes(req.messages, sees)
+                const promptBytes = v5PromptBytes(req.messages, sees, null, req)
                 const maxBytes = v5MaxBytes()
                 if (promptBytes > maxBytes) {
                   return errorResponse(

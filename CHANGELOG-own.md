@@ -1,6 +1,6 @@
-# trae-oauth 架构与维护说明（0.3.0）
+# trae-oauth 架构与维护说明（0.3.1）
 
-包名 `trae-oauth`，版本 `0.3.0`，MIT 协议。
+包名 `trae-oauth`，版本 `0.3.1`，MIT 协议。
 
 ## 加载方式
 
@@ -16,6 +16,7 @@ Magpie 以本地目录路径或 GitHub 仓库加载本插件，provider id 为 `
   - 统一 `postContinuation` 管理 `ToolSearch`、被路由拦截/损坏工具调用的同上下文续传恢复（最多 2 轮）与只思考无正文续问（最多 3 轮），具备 `STALL_MS` 响应头与流空闲超时、abort 透传与 `200 application/json` 错误识别。
   - `parseV5History` 解析当轮新增 `event: history`，当模型直接调用客户端已声明工具被 Trae V5 路由静默拦截（无 `tool_call_delta`、仅 `history` 写入拒绝记录）时零往返直接恢复原工具调用，并在 `DeferExecuteTool` 增量分片损坏时回退读取服务端组装参数；杜绝将 `finish_reason: "tool_calls"` 静默降级为 `"stop"`，异常空转与文本-输出 token 缺口均记录至 `~/.config/trae-oauth/diag.jsonl`。
   - 内置 4 MB UTF-8 字节 SSE 保护、非阻塞流取消、嵌套参数深合并（保留短重复增量）、带 16 字符确认缓冲的 `v5ReasoningDeduper`、`Task` 子代理映射与 `trae_task_unavailable` 拦截、以及同轮图片 SHA-256 去重上传。
+  - `v5ImageReadTools` / `v5VisionHint` 在 `sees === true` 且客户端声明内置本地读图工具（如支持图片的 `Read`/`read_file` 或 `view_image`，自动排除 `mcp__*` 外部工具与纯文本读取工具）时，于系统前缀附带一行固定能力提示，弥补 V5 延迟加载隐藏工具说明的问题，保持跨轮 KV-Cache 前缀稳定（可通过 `TRAE_V5_VISION_HINT=0` 关闭）。
 - `index.mjs`：插件入口、OAuth 认证与刷新、模型目录管理（含 `TRAE_CN_INTERNAL` 隐藏非对话条目过滤）、企业席位与 Trae Global 隔离路由。
   - 仅消费级 Trae CN 预设模型启用 V5；企业席位与企业内置模型保持原有控制台/直连路径（直连仅允许 `https:` 或本机回环）。
   - 维护按 `(cfg, fn)` 分桶、1 小时 TTL、上限 256 项的 `v5Mode0` 降级缓存与 `v5FnMiss` 跳过缓存。

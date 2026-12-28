@@ -90,10 +90,20 @@ export function v5DefaultModeType() {
   return 2
 }
 
+export function v5VisionHintEnabled() {
+  const raw = String(process.env.TRAE_V5_VISION_HINT ?? "").trim().toLowerCase()
+  return !["0", "false", "off", "no"].includes(raw)
+}
+
 const PROGRESS = new Set(["output_text_delta", "reasoning_delta", "tool_call_delta", "request_completion", "error", "token_usage"])
 const WRAPPER_ID_KEYS = new Set(["toolName", "tool_name", "name"])
 const TRAE_SUBAGENT_NAMES = new Set(["task", "agent"])
 const TOOL_NOT_AVAILABLE_RE = /\bnot available in given tool list\b|\btool['’]?s? name\b[^\n]*\bnot available\b/i
+const EXTERNAL_MCP_PREFIX_RE = /^mcp(?:__|[:.])/i
+const DIRECT_IMAGE_READ_TOOLS = new Set(["viewimage", "readimage", "openimage", "inspectimage", "loadimage"])
+const FILE_READ_TOOLS = new Set(["read", "readfile", "viewfile", "fileread", "readlocalfile", "getfile"])
+const IMAGE_CAPABLE_DESC_RE = /\b(?:images?|png|jpe?g|webp|gif|bmp|multimodal)\b|图片|图像/i
+const IMAGE_UNSUPPORTED_DESC_RE = /\b(?:cannot|can['’]?t|unable to|does not|doesn['’]?t|not support(?:ed|s)?|never|do not|don['’]?t)\b[^.\n]{0,40}\b(?:images?|png|jpe?g|webp|gif)\b|不支持[^。\n]{0,20}(?:图片|图像)/i
 const plainName = (s) => String(s ?? "").toLowerCase().replace(/[\s_.-]+/g, "")
 
 export function sealV5(plain, { salt = randomBytes(8), nonce = randomBytes(12), at = Math.floor(Date.now() / 1000) } = {}) {
@@ -194,6 +204,44 @@ const declaredTools = (req) => new Map(offeredOf(req ?? {}).map((fn) => [fn.name
   name: fn.name, description: String(fn.description ?? ""), parameters: fn.parameters ?? { type: "object", properties: {} },
 }]))
 
+// Identify declared built-in client tools that read local image files so V5
+// can surface their image-reading capability when Trae's deferred tool router
+// hides tool descriptions on the initial turn.
+export function v5ImageReadTools(tools) {
+  const list = tools instanceof Map ? [...tools.values()] : Array.isArray(tools) ? tools : [...declaredTools(tools).values()]
+  const names = []
+  for (const fn of list) {
+    const name = String(fn?.name ?? "").trim()
+    if (!name || EXTERNAL_MCP_PREFIX_RE.test(name)) continue
+    const key = plainName(name)
+    if (DIRECT_IMAGE_READ_TOOLS.has(key)) {
+      names.push(name)
+      continue
+    }
+    if (FILE_READ_TOOLS.has(key)) {
+      const desc = String(fn?.description ?? "")
+      if (IMAGE_CAPABLE_DESC_RE.test(desc) && !IMAGE_UNSUPPORTED_DESC_RE.test(desc)) {
+        names.push(name)
+      }
+    }
+  }
+  return names
+}
+
+export function v5VisionHint(tools, sees = true) {
+  if (!sees || !v5VisionHintEnabled()) return ""
+  const names = v5ImageReadTools(tools)
+  if (!names.length) return ""
+  const listed = names.map((n) => `\`${n}\``).join(", ")
+  const plural = names.length > 1
+  return `[Capability note: Native image input is enabled in this session. Deferred ${plural ? "tools" : "tool"} ${listed} ${plural ? "support" : "supports"} reading local image files directly; prefer ${plural ? "them" : "it"} over external vision tools when inspecting local images.]`
+}
+
+function withSystemHint(asked, hint) {
+  if (!hint || !asked?.prompt?.trim()) return asked
+  return { ...asked, system: asked.system ? `${asked.system}\n\n${hint}` : hint }
+}
+
 const imageKey = (image) => createHash("sha256").update(image.data).digest("hex")
 
 // Upload each distinct active-turn image once (deduped by SHA-256).
@@ -220,8 +268,9 @@ function readV5(messages, sees, imageIds) {
 }
 const wholeOf = (r) => (r.system ? `${r.system}\n\n${r.prompt}` : r.prompt)
 
-export function v5PromptBytes(messages, sees = true, imageIds = null) {
-  const asked = readV5(messages, sees, imageIds)
+export function v5PromptBytes(messages, sees = true, imageIds = null, req = null) {
+  const hint = req ? v5VisionHint(declaredTools(req), sees) : ""
+  const asked = withSystemHint(readV5(messages, sees, imageIds), hint)
   return Buffer.byteLength(wholeOf(asked), "utf8")
 }
 
@@ -281,8 +330,8 @@ const CUT_START = "[The start of this message was omitted.]\n"
 // Clip a conversation to both UTF-8 byte budget (maxBytes, guarding 4044)
 // and optional token budget (maxTokens > 0, guarding 4026 under mode_type=0
 // or explicit MAGPIE_TRAE_V5_INPUT_TOKENS).
-function fitV5(messages, sees, imageIds, tools, { maxBytes = v5MaxBytes(), maxTokens = 0 } = {}) {
-  const read = (list) => readV5(list, sees, imageIds)
+function fitV5(messages, sees, imageIds, tools, { maxBytes = v5MaxBytes(), maxTokens = 0, hint = "" } = {}) {
+  const read = (list) => withSystemHint(readV5(list, sees, imageIds), hint)
   const all = read(messages)
   const toolText = tools.size ? JSON.stringify([...tools.values()]) : ""
   const tokenBudget = maxTokens > 0 ? Math.max(maxTokens - Math.ceil(toolText.length * 0.35) - 200, Math.ceil(maxTokens / 4)) : Infinity
@@ -301,8 +350,10 @@ function fitV5(messages, sees, imageIds, tools, { maxBytes = v5MaxBytes(), maxTo
   const bCost = (m) => Buffer.byteLength(wholeOf(readV5([m], false)), "utf8") + 16
   const tCosts = rest.map(tCost)
   const bCosts = rest.map(bCost)
-  let tLeft = tokenBudget === Infinity ? Infinity : tokenBudget - sys.reduce((n, m) => n + tCost(m), 0) - 10
-  let bLeft = byteBudget - sys.reduce((n, m) => n + bCost(m), 0) - 64
+  const hintBytes = hint ? Buffer.byteLength(hint, "utf8") + 2 : 0
+  const hintTokens = hint ? v5Tokens(hint) + 2 : 0
+  let tLeft = tokenBudget === Infinity ? Infinity : tokenBudget - sys.reduce((n, m) => n + tCost(m), 0) - hintTokens - 10
+  let bLeft = byteBudget - sys.reduce((n, m) => n + bCost(m), 0) - hintBytes - 64
 
   let first = rest.length > 1 && bCosts[0] <= bLeft / 4 && (tokenBudget === Infinity || tCosts[0] <= tLeft / 4)
   if (first) {
@@ -412,10 +463,11 @@ export function v5Request(req, a, site, model, {
 } = {}) {
   if (!site?.hosts?.billing) return null
   const tools = declaredTools(req)
+  const visionHint = v5VisionHint(tools, sees)
   const effectiveTokens = maxTokens > 0 ? maxTokens : modeType === 0 ? 180_000 : 0
   const asked = overflowMode === "clip"
-    ? fitV5(req?.messages, sees, imageIds, tools, { maxBytes, maxTokens: effectiveTokens })
-    : readV5(req?.messages, sees, imageIds)
+    ? fitV5(req?.messages, sees, imageIds, tools, { maxBytes, maxTokens: effectiveTokens, hint: visionHint })
+    : withSystemHint(readV5(req?.messages, sees, imageIds), visionHint)
   const prompt = wholeOf(asked)
   if (!prompt.trim()) return null
   const bytes = Buffer.byteLength(prompt, "utf8")

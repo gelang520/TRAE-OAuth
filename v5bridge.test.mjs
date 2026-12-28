@@ -14,11 +14,13 @@ import {
   unsealV5,
   v5Events,
   v5Headers,
+  v5ImageReadTools,
   v5Images,
   v5PromptBytes,
   v5ReasoningDeduper,
   v5Request,
   v5Status,
+  v5VisionHint,
   V5_PATH,
 } from "./v5bridge.mjs"
 import { TraeCNAuthPlugin, TraeGlobalAuthPlugin, _internal } from "./index.mjs"
@@ -51,7 +53,7 @@ afterEach(async () => {
   _internal.SITES["trae-cn"].hosts.billing = ORIG_BILLING
   _internal.SITES["trae-cn"].hosts.api = ORIG_API
   _internal.SITES["trae-cn"].hosts.console = ORIG_CONSOLE
-  for (const k of ["TRAE_TRANSPORT", "TRAE_V5_OVERFLOW", "TRAE_V5_MODE_TYPE", "MAGPIE_TRAE_V5_MAX_BYTES", "MAGPIE_TRAE_V5_INPUT_TOKENS", "MAGPIE_TRAE_V5_STALL_MS"]) {
+  for (const k of ["TRAE_TRANSPORT", "TRAE_V5_OVERFLOW", "TRAE_V5_MODE_TYPE", "TRAE_V5_VISION_HINT", "MAGPIE_TRAE_V5_MAX_BYTES", "MAGPIE_TRAE_V5_INPUT_TOKENS", "MAGPIE_TRAE_V5_STALL_MS"]) {
     if (ORIG_ENV[k] === undefined) delete process.env[k]
     else process.env[k] = ORIG_ENV[k]
   }
@@ -781,6 +783,61 @@ describe("index.mjs V5 integration", () => {
     expect(j.choices[0].message.content).toBe("v3 forced ok")
     expect(fake.seen.map((r) => r.path)).not.toContain(V5_PATH)
     expect(fake.seen.map((r) => r.path)).not.toContain("/api/agent/v3/llm_utils_chat")
+  })
+
+  test("v5VisionHint surfaces deferred image-capable local file readers cleanly without false positives", () => {
+    const kimiTools = [
+      { type: "function", function: { name: "Read", description: "Read a UTF-8 or UTF-16 text file, an image, or a video file from the active environment's filesystem.", parameters: { type: "object", properties: { path: { type: "string" } } } } },
+      { type: "function", function: { name: "Bash", description: "Run shell commands", parameters: { type: "object", properties: { command: { type: "string" } } } } },
+      { type: "function", function: { name: "mcp__minimax-plugin2__describe_images", description: "Vision Q&A on images using an HTTPS url.", parameters: { type: "object", properties: {} } } },
+      { type: "function", function: { name: "generate_image", description: "Generate an image from a prompt.", parameters: { type: "object", properties: {} } } },
+    ]
+    expect(v5ImageReadTools({ tools: kimiTools })).toEqual(["Read"])
+
+    // Direct image viewer tools (e.g. Codex view_image) are recognized even with minimal descriptions
+    const codexTools = [
+      { type: "function", function: { name: "view_image", description: "View local image", parameters: { type: "object", properties: {} } } },
+      { type: "function", function: { name: "read_file", description: "Read a UTF-8 text file from disk.", parameters: { type: "object", properties: {} } } },
+    ]
+    expect(v5ImageReadTools({ tools: codexTools })).toEqual(["view_image"])
+
+    // Text-only or explicitly non-image file readers must NOT trigger the hint
+    const textOnlyTools = [
+      { type: "function", function: { name: "Read", description: "Read a UTF-8 text file. Cannot read images or binary files.", parameters: { type: "object", properties: {} } } },
+      { type: "function", function: { name: "read_file", description: "读取纯文本文件，不支持图片或二进制文件。", parameters: { type: "object", properties: {} } } },
+      { type: "function", function: { name: "describe_images", description: "External vision model for image Q&A.", parameters: { type: "object", properties: {} } } },
+    ]
+    expect(v5ImageReadTools({ tools: textOnlyTools })).toEqual([])
+    expect(v5VisionHint({ tools: textOnlyTools }, true)).toBe("")
+
+    // Disabled when sees=false or TRAE_V5_VISION_HINT=0
+    expect(v5VisionHint({ tools: kimiTools }, false)).toBe("")
+    process.env.TRAE_V5_VISION_HINT = "0"
+    expect(v5VisionHint({ tools: kimiTools }, true)).toBe("")
+    delete process.env.TRAE_V5_VISION_HINT
+
+    // Attached inside system prefix (before User:), deterministic across turns, and byte-aligned with v5PromptBytes
+    const turn1 = { model: "deepseek-v4.1-flash-1214", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "check map.png" }], tools: kimiTools }
+    const turn2 = { model: "deepseek-v4.1-flash-1214", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "check map.png" }, { role: "assistant", content: "ok" }, { role: "user", content: "next" }], tools: kimiTools }
+    const r1 = v5Request(turn1, A, _internal.SITES["trae-cn"], "deepseek-v4.1-flash-1214", { sees: true })
+    const r2 = v5Request(turn2, A, _internal.SITES["trae-cn"], "deepseek-v4.1-flash-1214", { sees: true })
+    const t1 = r1.obj.input.user_message.messages[0].text_content
+    const t2 = r2.obj.input.user_message.messages[0].text_content
+    expect(t1).toContain("Deferred tool `Read` supports reading local image files directly")
+    expect(t1.indexOf("[Capability note:")).toBeGreaterThan(t1.indexOf("SYS"))
+    expect(t1.indexOf("[Capability note:")).toBeLessThan(t1.indexOf("User: check map.png"))
+    expect(t2.startsWith(t1)).toBe(true) // 100% stable KV-cache prefix across turns
+    expect(Buffer.byteLength(t1, "utf8")).toBe(v5PromptBytes(turn1.messages, true, null, turn1))
+
+    // Clip mode accounts for hint bytes and never exceeds maxBytes
+    const clipped = v5Request(
+      { model: "deepseek-v4.1-flash-1214", messages: [{ role: "system", content: "SYS" }, { role: "user", content: "x".repeat(900) }], tools: kimiTools },
+      A,
+      _internal.SITES["trae-cn"],
+      "deepseek-v4.1-flash-1214",
+      { sees: true, overflowMode: "clip", maxBytes: 700, maxTokens: 0 },
+    )
+    expect(Buffer.byteLength(clipped.obj.input.user_message.messages[0].text_content, "utf8")).toBeLessThanOrEqual(700)
   })
 
   test("chatModel hides TRAE_CN_INTERNAL entries and opencode.mjs exports only plugins", () => {
