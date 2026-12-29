@@ -2,6 +2,11 @@
 
 包名 `trae-oauth`，版本 `0.4.1`，MIT 协议。
 
+## 本地修复记录（2026-12-30）
+
+- fix1（`trae-oauth-0.4.1-fix1.tgz`）：`oldShape` 改为只把 15 位 deviceId 视为旧形状、64 位 hex machineId 视为新形状，修复 38 个 trae-cn 账号中 `(32,32)/(16,64)/(16,36)/(15,64)` 四种形状全部判不出、4011 后从不切 `chatDevice` 的问题。
+- fix2（`trae-oauth-0.4.1-fix2.tgz`）：`shouldFallbackV3` 去掉第三个分支的 `accessRejected` 正则门槛，v5 返回 4011 的两种措辞（`access_rejected [U002]` 与 `We're sorry, your requests have exceeded the rate limit...`）都会回退 agent-v3；此前 23:44-23:48 那批 429 正是第二种措辞未命中正则、插件直接抛 `refusedApp` 造成。
+
 ## 加载方式
 
 Magpie 以本地目录路径或 GitHub 仓库加载本插件，provider id 为 `trae-cn` 与 `trae-global`，沿用 `~/.config/magpie/plugin-auth.json` 中的现有账号。安装本插件前需移除 npm 版 `@magpie-community/opencode-trae-auth`，避免 provider 冲突。

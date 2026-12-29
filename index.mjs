@@ -609,10 +609,14 @@ function chatDevice(a, site) {
   return { ...a, deviceId, machineId }
 }
 
-// oldShape is a sign-in stored as the 16-digit id and 32-hex machine id
-// 0.2.71 stopped making. Only that shape is ever asked as chatDevice.
+// oldShape is a sign-in stored in any shape other than the 15-digit id and
+// 64-hex machine id chatDevice makes (0.2.71's 16/32, plus the 16/64, 16/36,
+// 32/32, 32/36 shapes imported from other tools). Any of them is asked once
+// as chatDevice after a 4011; chatDevice returns the account unchanged when
+// it is already 15/64.
 function oldShape(a) {
-  return /^\d{16}$/.test(String(a.deviceId ?? "")) && /^[0-9a-f]{32}$/i.test(String(a.machineId ?? ""))
+  if (!/^\d{15}$/.test(String(a.deviceId ?? ""))) return true
+  return !/^[0-9a-f]{64}$/i.test(String(a.machineId ?? ""))
 }
 
 // newDeviceKey is the device's key pair, an ECDSA P-256 one as the clients
@@ -7365,14 +7369,16 @@ const makePlugin = (site) => async ({ client }) => {
               await save(toAuth(a, site))
               readAt.delete(who)
             }
-            // Fall back to agent-v3 only when v5 wasn't available (404), when
-            // running legacy mode and llm_utils_chat returned 4011, or when v5
-            // itself hit access_rejected. Never fall back on normal v5 rate
-            // limits, 4026/4044 overflows, V5_STALL, auth expiry, or 5xx.
+            // Fall back to agent-v3 when v5 wasn't available (404), when
+            // running legacy mode and llm_utils_chat returned 4011, or when
+            // v5 returned 4011 in either of its two wordings (access_rejected
+            // [U002], or the "exceeded the rate limit" line Trae CN also uses
+            // for 4011). 4026/4044 overflows, V5_STALL, auth expiry and 5xx
+            // still go out as they are.
             const shouldFallbackV3 = v3able && !triedV3 && why && (
               (v5absent && REFUSED.includes(why.code)) ||
               (!v5Allowed && REFUSED.includes(why.code)) ||
-              (v5Allowed && REFUSED.includes(why.code) && accessRejected.test(why.message || ""))
+              (v5Allowed && REFUSED.includes(why.code))
             )
             if (shouldFallbackV3) {
               const out = await askV3()

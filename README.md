@@ -1,8 +1,15 @@
 # TRAE-OAuth
 
-Trae CN / Trae Global provider plugin for [Magpie](https://github.com/yetone/magpie) and OpenCode (`trae-oauth`, v0.4.0).
+Trae CN / Trae Global provider plugin for [Magpie](https://github.com/yetone/magpie) and OpenCode (`trae-oauth`, v0.4.1-fix2, 2026-12-30).
 
 Built on [`@magpie-community/opencode-trae-auth`](https://github.com/magpie-community/plugins/tree/main/packages/trae) (MIT). Uses Trae CN's official encrypted V5 channel (`/api/agent/v5/generate` on `api5-normal.mchost.guru`) with a **hybrid stateful engine** (`context_id` + `history_id_list` + `tool_results` + `user_followup`, backed by bounded active-turn reasoning replay on stateless cold starts), large-context `mode_type=2`, lossless routing-group overflow, delta billing settlement, and hardened agent-v3 fallback.
+
+## Fixed Release (2026-12-30)
+
+This `0.4.1-fix2` build repairs two rate-limit/device failover defects:
+
+- Imported accounts in `(32,32)`, `(16,64)`, `(16,36)`, and `(15,64)` device shapes were not recognized by `oldShape`, so a V5 `4011` never rebound a suitable chat device.
+- The agent-v3 fallback required an `access_rejected` wording even for V5 `4011`; the alternate “requests have exceeded the rate limit” wording surfaced as `429 refusedApp` instead of retrying through `agentv3.mjs`.
 
 ## Architecture & Capabilities
 
@@ -72,7 +79,13 @@ MIT. Based on [`magpie-community/plugins`](https://github.com/magpie-community/p
 
 ## 中文说明
 
-`trae-oauth`（`0.4.0`）是面向 [Magpie](https://github.com/yetone/magpie) 与 OpenCode 的 Trae CN / Trae Global 供应商插件，默认通过 Trae CN 3.4.44 官方加密 V5 通道（`api5-normal.mchost.guru/api/agent/v5/generate`）提供混合有状态与大上下文服务。
+`trae-oauth`（`0.4.1-fix2`，2026-12-30）是面向 [Magpie](https://github.com/yetone/magpie) 与 OpenCode 的 Trae CN / Trae Global 供应商插件，默认通过 Trae CN 3.4.44 官方加密 V5 通道（`api5-normal.mchost.guru/api/agent/v5/generate`）提供混合有状态与大上下文服务。
+
+### 本修复版
+
+- 修复导入账号的四种设备形状 `(32,32)`、`(16,64)`、`(16,36)`、`(15,64)` 无法命中旧形状，导致 V5 返回 `4011` 后不切换聊天设备的问题。
+- 修复 V5 `4011` 的两种上游措辞中，“请求超过速率限制”那一类不会回退 `agent-v3`，而是直接抛 `429 refusedApp` 的问题。
+- 不包含、也不会读取或提交任何账号导出文件；账号仍由 Magpie 本地配置保存。
 
 ### 当前架构特性
 
