@@ -1,10 +1,12 @@
 # TRAE-OAuth
 
-Trae CN / Trae Global provider plugin for [Magpie](https://github.com/yetone/magpie) and OpenCode (`trae-oauth`, v0.4.1-fix2, 2026-12-30).
+Trae CN / Trae Global provider plugin for [Magpie](https://github.com/yetone/magpie) and OpenCode (`trae-oauth`, v0.4.1-fix3, 2026-12-30).
 
 Built on [`@magpie-community/opencode-trae-auth`](https://github.com/magpie-community/plugins/tree/main/packages/trae) (MIT). Uses Trae CN's official encrypted V5 channel (`/api/agent/v5/generate` on `api5-normal.mchost.guru`) with a **hybrid stateful engine** (`context_id` + `history_id_list` + `tool_results` + `user_followup`, backed by bounded active-turn reasoning replay on stateless cold starts), large-context `mode_type=2`, lossless routing-group overflow, delta billing settlement, and hardened agent-v3 fallback.
 
 ## Fixed Release (2026-12-30)
+
+This `0.4.1-fix3` build adds a third fix (2026-12-30): agent-v3 requests are realigned with the official Trae CN 3.4.46 (code 20261224) request shape (45 header set, unencoded X-Device-Brand, updated X-OS-Version, Accept: */*, X-Requested-At-Ms), eliminating the ccess_rejected [U002] (4011) burst on the v3 fallback path; four models verified HTTP 200 with zero 4011 in the following 12 minutes of logs.
 
 This `0.4.1-fix2` build repairs two rate-limit/device failover defects:
 

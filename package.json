@@ -1,6 +1,6 @@
 {
   "name": "trae-oauth",
-  "version": "0.4.1",
+  "version": "0.4.1-fix3",
   "description": "OpenCode/Magpie provider plugin for Trae CN and Trae Global — hybrid stateful encrypted V5 channel (context_id + history_id_list + tool_results) with mode_type=2 large context, light in-turn reasoning replay fallback, overflow failover, delta billing settlement, and agent-v3 fallback.",
   "type": "module",
   "main": "./opencode.mjs",

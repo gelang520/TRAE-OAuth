@@ -4,6 +4,7 @@
 
 ## 本地修复记录（2026-12-30）
 
+- fix3（agentv3.mjs，2026-12-30，实测通过）：通过 Frida hook Trae CN NativeExtensionService 的 masticate 加密函数（harness.dll+0xE9653B0）确认抓到的 key 与插件 BASE_KEY 完全一致（6195f24c…b955），4011 与密钥无关。根因是 agent-v3 请求形状与官方 Trae CN 3.4.46（code 20261224）不一致：V3_CLIENT 升级为 { version: "3.4.46", code: "20261224" }；v3Headers() 重写为对齐官方 45 个请求头（移除 X-Helios / X-Medusa / X-Neptune / X-Cloudide-Token / X-Uid / X-Plugin-Channel / X-Ss-Dp / Request-Traffic-Type / X-Tt-Trace-Id；X-Device-Brand 不再 encodeURIComponent；X-OS-Version 改为 Windows 10 IoT Enterprise LTSC 2021；Accept 改为 */*；补齐 x-lgw-req-sdk-type / x-net-sdk-domain-dispatch / x-ttnet-bypass-decompression / x-ttnet-bypass-cookie / package-type / app-version / x-app-version-code / x-ide-version-code / x-requested-at-ms / sec-fetch-*）；seal() 新增 atMs = at*1000 + randomInt(0,900) 并随 X-Requested-At-Ms 下发。上线后 deepseek-v4.1-flash-1214-max（7.5s）、glm-5.3-max（4.2s）、DeepSeek-V4-Pro-Official-max（6.6s）、kimi-k3.2-flash-max（3.3s）全部 HTTP 200 返回正常，12 分钟日志内 4011/access_rejected 计数为 0。
 - fix1（`trae-oauth-0.4.1-fix1.tgz`）：`oldShape` 改为只把 15 位 deviceId 视为旧形状、64 位 hex machineId 视为新形状，修复 38 个 trae-cn 账号中 `(32,32)/(16,64)/(16,36)/(15,64)` 四种形状全部判不出、4011 后从不切 `chatDevice` 的问题。
 - fix2（`trae-oauth-0.4.1-fix2.tgz`）：`shouldFallbackV3` 去掉第三个分支的 `accessRejected` 正则门槛，v5 返回 4011 的两种措辞（`access_rejected [U002]` 与 `We're sorry, your requests have exceeded the rate limit...`）都会回退 agent-v3；此前 23:44-23:48 那批 429 正是第二种措辞未命中正则、插件直接抛 `refusedApp` 造成。
 

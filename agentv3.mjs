@@ -56,7 +56,7 @@
 // llm_utils_chat.
 
 import { crc32 } from "node:zlib"
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt, randomUUID } from "node:crypto"
 import { appendFileSync, mkdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -64,7 +64,7 @@ import { join } from "node:path"
 export const V3_PATH = "/api/agent/v3/create_agent_task"
 // the client this task is asked as: Trae CN 3.4.44, the version the official
 // client sent in the 2026-12-24 capture
-export const V3_CLIENT = { version: "3.4.44", code: "20261222" }
+export const V3_CLIENT = { version: "3.4.46", code: "20261224" }
 // Trae CN's client's own key (also in trae2api-hub, from the client)
 const BASE_KEY = Buffer.from("6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955", "hex")
 const OLD_IMAGE = "[历史图片（早前轮次已发过，本轮未重新附上）]"
@@ -83,7 +83,7 @@ export function seal(plain, { salt = randomBytes(8), nonce = randomBytes(12), at
   const c = createCipheriv("aes-256-gcm", key, nonce)
   c.setAAD(Buffer.from(String(at), "ascii"))
   const ct = Buffer.concat([c.update(Buffer.from(plain, "utf8")), c.final()])
-  return { body: Buffer.concat([nonce, ct, c.getAuthTag()]).toString("base64"), pin: Buffer.from(salt).toString("hex"), at: String(at) }
+  return { body: Buffer.concat([nonce, ct, c.getAuthTag()]).toString("base64"), pin: Buffer.from(salt).toString("hex"), at: String(at), atMs: String(at * 1000 + randomInt(0, 900)) }
 }
 
 // unseal is seal undone, for tests and debugging
@@ -127,30 +127,27 @@ const LSCBD_AID = "787976"
 export function v3Headers(a, site, sealed = null) {
   const trace = randomBytes(16).toString("hex")
   const span = randomBytes(8).toString("hex")
+  const nowMs = sealed && sealed.atMs ? String(sealed.atMs) : String(Date.now())
   return {
     "Content-Type": "application/json",
-    Accept: sealed ? "text/event-stream" : "application/json",
+    Accept: "*/*",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
     "User-Agent": "TraeClient/TTNet",
     Authorization: `Cloud-IDE-JWT ${a.token}`,
-    "X-Cloudide-Token": a.token,
     "X-Ide-Token": a.token,
-    "X-Uid": String(a.uid ?? ""),
     "X-App-Id": site.appId,
-    "App-Version": V3_CLIENT.version,
     "X-App-Version": V3_CLIENT.version,
+    "X-App-Version-Code": V3_CLIENT.code,
     "X-Ide-Version": V3_CLIENT.version,
     "X-Ide-Version-Code": V3_CLIENT.code,
-    "X-App-Version-Code": V3_CLIENT.code,
     "X-Ide-Version-Type": "stable",
-    "X-Plugin-Channel": "stable_cn",
     "Package-Type": "stable_cn",
     "X-Device-Id": String(a.deviceId ?? ""),
     "X-Machine-Id": String(a.machineId ?? ""),
     "X-Device-Type": "windows",
     "X-Device-Cpu": "Intel",
-    "X-OS-Version": "Windows 11 Pro",
-    "X-Device-Brand": encodeURIComponent(site.brand || "All Series"),
-    "Request-Traffic-Type": "prod",
+    "X-OS-Version": "Windows 10 IoT Enterprise LTSC 2021",
+    "X-Device-Brand": site.brand || "Default string",
     "X-User-Region": "CN",
     "X-Harness": "1",
     "X-Bridge-Transport": "aha",
@@ -160,19 +157,15 @@ export function v3Headers(a, site, sealed = null) {
     "X-Lgw-Req-Sdk-Type": "3",
     "X-Lscbd-Aid": LSCBD_AID,
     "X-Lscbd-Platform": "windows",
-    "X-Ss-Dp": LSCBD_AID,
-    // Trae CN answers 403 4011 access_rejected [U002] to a task request when
-    // either of these two SDK headers is absent
-    "X-Helios": heliosHeader(),
-    "X-Medusa": medusaHeader(),
-    "X-Neptune": NEPTUNE,
+    "X-Net-Sdk-Domain-Dispatch": "1",
+    "X-Ttnet-Bypass-Decompression": "1",
+    "X-Ttnet-Bypass-Cookie": "0",
     "X-Custom-Trace-Id": trace,
     Traceparent: `00-${trace}-${span}-01`,
     "X-Flow-Traceparent": `04-${trace}-${span}-01`,
-    "X-Tt-Trace-Id": `00-${randomBytes(16).toString("hex")}-${span}-01`,
     "X-Request-Id": "req_" + randomUUID(),
     "X-Trae-Request-Id": "req_" + randomBytes(12).toString("hex"),
-    ...(sealed ? { Referer: `https://trae-api-cn.mchost.guru${V3_PATH}`, "X-Request-Pin": sealed.pin, "X-Requested-At": sealed.at, "X-Requested-At-Ms": String(Date.now()) } : {}),
+    ...(sealed ? { Referer: `https://trae-api-cn.mchost.guru${V3_PATH}`, "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Site": "none", "X-Request-Pin": sealed.pin, "X-Requested-At": sealed.at, "X-Requested-At-Ms": nowMs, "App-Version": V3_CLIENT.version } : {}),
   }
 }
 const isImage = (p) => !!p && typeof p === "object" && (p.type === "image_url" || p.type === "image" || p.type === "input_image" || p.image_url != null)
